@@ -132,14 +132,18 @@ def main():
             with measurements.stage(stage) as metric:
                 if stage in ("geometry", "material"):
                     metric.update(fit(request))
-                elif stage in ("bake", "bake_join"):
+                elif stage in ("bake", "bake_probe", "bake_join"):
                     model, saved = model_from_checkpoint(request["geometry"])
                     if saved["iteration"] != saved["contract"]["schedule"]["geometry_steps"]:
                         raise ValueError("Baking requires completed geometry")
                     config = saved["contract"]["config"]["bake"]
                     geometry_sha = saved["geometry_sha256"]
                     metric["gaussians"] = len(model.get_xyz)
-                    if stage == "bake":
+                    if stage == "bake_probe":
+                        if saved["contract"]["config"]["mode"] != "smoke":
+                            raise ValueError("The bake probe is an isolated native-resolution measurement")
+                        config = dict(config, resolution=64, cubemap_px=256, sh_height=256)
+                    if stage != "bake_join":
                         metric.update(bake_chunk(model, geometry_sha, config, request["start"], request["limit"], output))
                     else:
                         metric.update(join_chunks(request["chunks"], model, geometry_sha, config, output))
