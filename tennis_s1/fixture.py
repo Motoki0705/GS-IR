@@ -38,45 +38,82 @@ def projection_check(camera, pinhole):
     return error
 
 
-def analytic_shadows(model, post_count):
+CASTER_SIGMA = 0.026
+CASTER_OPACITY = 0.98
+SHADOW_MAP_SIZE = 128
+SHADOW_MAP_PADDING = 0.04
+SHADOW_BIAS = 0.025
+
+
+def finite_shadow_reference(casters, probes, corners, elevation, sign):
+    """Analytic orthographic reference for the fixture's isotropic splats in the XZ solar plane."""
+    sine, cosine = math.sin(elevation), math.cos(elevation)
+    perpendicular = np.array([[-sine, 0.0, sign * cosine], [0.0, 1.0, 0.0]])
+    forward = np.array([-sign * cosine, 0.0, -sine])
+    footprint = corners @ perpendicular.T
+    lower = footprint.min(0) - SHADOW_MAP_PADDING
+    pitch = (footprint.max(0) + SHADOW_MAP_PADDING - lower) / SHADOW_MAP_SIZE
+
+    # Each nearest-cell lookup samples its texel center. The EWA rasterizer adds
+    # 0.3 px squared of low-pass variance in each screen dimension.
+    cell = np.floor((probes @ perpendicular.T - lower) / pitch)
+    centres = lower + (cell + 0.5) * pitch
+    delta = centres[:, None, :] - (casters @ perpendicular.T)[None, :, :]
+    variance = CASTER_SIGMA**2 + 0.3 * pitch**2
+    alpha = CASTER_OPACITY * np.exp(-0.5 * np.sum(delta**2 / variance, axis=-1))
+    closer = (casters @ forward)[None, :] < (probes @ forward)[:, None] - SHADOW_BIAS
+    alpha = np.where(closer & (alpha >= 1 / 255), alpha, 0)
+    # At least half the ray opacity must come from casters in front of the receiver.
+    return 1 - np.prod(1 - alpha, axis=1) >= 0.5
+
+
+def analytic_shadows(model, post_count, report):
     xyz, opacity, scale, rotation = field(model)
-    # The foreground contains Gaussian samples of a 1 m post and a thin board.
     # Probe a receiver with analytic z=0 to isolate light-space depth from learned camera depth.
     assert post_count < len(xyz)
     foreground = xyz[:, 2] >= 0
+    caster_positions = xyz[foreground]
     casters = (
-        xyz[foreground], torch.full_like(opacity[foreground], 0.98),
-        torch.full_like(scale[foreground], 0.026), rotation[foreground],
+        caster_positions, torch.full_like(opacity[foreground], CASTER_OPACITY),
+        torch.full_like(scale[foreground], CASTER_SIGMA), rotation[foreground],
     )
     corners = receiver_corners([[-4.25, -0.6, -0.01], [4.25, 0.6, 1.08]], xyz.device)
+    points_np, corners_np = caster_positions.detach().cpu().numpy(), corners.cpu().numpy()
     distances = torch.linspace(0.04, 4.17, 620, device="cuda")
-    report = []
+    spacing = float((distances[-1] - distances[0]) / (len(distances) - 1))
     for elevation in (15, 45, 75):
         angle = math.radians(elevation)
-        expected = 1 / math.tan(angle)
+        ideal_length = 1 / math.tan(angle)
         for sign in (1, -1):
             direction = xyz.new_tensor([sign * math.cos(angle), 0, math.sin(angle)])
-            light = shadow_map(direction, corners, casters, 128, 0.04)
-            points = torch.zeros((len(distances), 3), device="cuda")
-            points[:, 0] = -sign * distances
-            seen, inside = visible(points, light, 0.025)
-            points[:, 0].neg_()
-            opposite, inside_other = visible(points, light, 0.025)
+            light = shadow_map(direction, corners, casters, SHADOW_MAP_SIZE, SHADOW_MAP_PADDING)
+            probes = torch.zeros((len(distances), 3), device="cuda")
+            probes[:, 0] = -sign * distances
+            expected_mask = finite_shadow_reference(points_np, probes.cpu().numpy(), corners_np, angle, sign)
+            seen, inside = visible(probes, light, SHADOW_BIAS)
             hits = distances[inside & ~seen]
-            if not len(hits):
+            if not len(hits) or not expected_mask.any():
                 raise ValueError(f"Post never cast a shadow at elevation {elevation}")
             length = float(hits.max())
-            if abs(length - expected) > 0.16 or (~opposite & inside_other & (distances > 0.14)).any():
-                raise ValueError(f"Wrong post length or direction: {elevation=} {sign=} {length=} {expected=}")
+            reference_length = float(distances.cpu().numpy()[expected_mask].max())
+            mismatches = int(np.count_nonzero(expected_mask != (inside & ~seen).cpu().numpy()))
+
+            probes[:, 0].neg_()
+            opposite, inside_other = visible(probes, light, SHADOW_BIAS)
+            sun_side_hit = bool((~opposite & inside_other & (distances > 0.14)).any())
             board = xyz.new_tensor([
                 [-sign * 0.45 / math.tan(angle), 0.36, 0],
                 [-sign * 0.45 / math.tan(angle), 0.60, 0],
             ])
-            board_visible, board_inside = visible(board, light, 0.025)
-            if not board_inside.all() or board_visible.tolist() != [False, True]:
-                raise ValueError("Thin board did not produce a local first-depth shadow")
-            report.append({"elevation_deg": elevation, "sign": -sign, "length_m": length, "analytical_m": expected})
-    return report
+            board_visible, board_inside = visible(board, light, SHADOW_BIAS)
+            board_check = bool(board_inside.all()) and board_visible.tolist() == [False, True]
+            report.append({
+                "elevation_deg": elevation, "sign": -sign, "length_m": length, "analytical_m": ideal_length,
+                "finite_raster_m": reference_length, "profile_mismatches": mismatches,
+                "sun_side_hit": sun_side_hit, "board_check": board_check,
+            })
+            if abs(length - reference_length) > spacing or mismatches > 1 or sun_side_hit or not board_check:
+                raise ValueError(f"Wrong shadow profile: {report[-1]}")
 
 
 def fixture_job(request, measured):
@@ -107,7 +144,8 @@ def fixture_job(request, measured):
         cold.create_from_pcd(pc, 1.5)
         journal["gaussians"] = len(cold.get_xyz)
         journal["projection_max_px"] = projection_check(captures["fixture-0"].camera(), captures["fixture-0"])
-        journal["shadows"] = analytic_shadows(cold, len(fixture_post))
+        journal["shadows"] = []
+        analytic_shadows(cold, len(fixture_post), journal["shadows"])
         del cold
 
     fixture = (captures, 1.5, pc)
