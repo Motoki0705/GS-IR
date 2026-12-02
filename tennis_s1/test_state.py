@@ -1,5 +1,6 @@
 """CPU regression for the exact managed geometry checkpoint format."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,6 +9,7 @@ import numpy as np
 import torch
 
 from scene.gaussian_model import GaussianModel
+from tennis_s1.fit import check_resume
 from tennis_s1.fixture import rendered_covariance
 from tennis_s1.inputs import digest, object_id
 from tennis_s1.state import load_state, save_state
@@ -44,6 +46,34 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(adam["param_groups"][0]["lr"], expected)
         self.assertEqual(adam["state"][0]["step"].item(), 1)
 
+    def test_geometry_benchmark_extension_requires_the_original_training_contract(self):
+        runtime = "9" * 64
+        config = {
+            "runtime_lock_sha256": runtime, "mode": "benchmark", "seed": 42,
+            "schedule": {"geometry_steps": 30000, "material_steps": 10000},
+            "benchmark_limits": {"geometry": 2000, "material": 200},
+        }
+        contract = {"stage": "geometry", "config": config, "capture_ids": ["frame-0", "frame-3"]}
+        saved = {"contract_sha256": object_id(contract), "iteration": 2000}
+        current = {**contract, "config": {
+            **config, "runtime_lock_sha256": "3" * 64, "benchmark_limits": {"geometry": 7000, "material": 200},
+        }}
+        with TemporaryDirectory(prefix="gsir-extension-") as tmp:
+            path = Path(tmp) / "request.json"
+            path.write_text(json.dumps({
+                "schema": "tennis_s1_request_v1", "config": config, "stop_after_step": 2000,
+            }))
+            extension = {
+                "request": {"path": str(path), "sha256": digest(path)},
+                "runtime": {"sha256": runtime},
+            }
+            check_resume(saved, current, extension)
+            with self.assertRaisesRegex(ValueError, "training option"):
+                check_resume(saved, {**current, "config": {**current["config"], "seed": 43}}, extension)
+            with self.assertRaisesRegex(ValueError, "capture order"):
+                check_resume(saved, {**current, "capture_ids": ["frame-3", "frame-0"]}, extension)
+            with self.assertRaisesRegex(ValueError, "completed prior benchmark"):
+                check_resume({**saved, "iteration": 1900}, current, extension)
 
     def test_world_covariance_distinguishes_physical_shape_changes(self):
         scales = torch.tensor([[0.04, 0.04, 0.04], [0.07, 0.04, 0.03]]).log()

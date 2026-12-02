@@ -93,10 +93,26 @@ def caster_mask(direction, receivers, xyz, scales, size, padding):
     return overlap & (centers[:, 2] - ALPHA_SUPPORT_SIGMAS * scale <= high[2] + padding)
 
 
+def column_casters(direction, receivers, gaussians, size, padding):
+    keep = caster_mask(direction, receivers, gaussians[0], gaussians[2], size, padding)
+    return tuple(values[keep] for values in gaussians)
+
+
+def weather_box_mask(xyz, plan):
+    box = plan["weather_box"]
+    matrix = torch.as_tensor(plan["nht_from_reference_court"], dtype=torch.float64, device=xyz.device)
+    bounds = matrix.new_tensor([box["minimum_m"], box["maximum_m"]])
+    if (box["reference_court"] != "court-000" or bounds.shape != (2, 3)
+            or not torch.isfinite(bounds).all() or not (bounds[1] > bounds[0]).all()):
+        raise ValueError("Invalid shared weather box")
+    inverse = torch.linalg.inv(matrix)
+    metric = xyz.to(matrix.dtype) @ inverse[:3, :3].T + inverse[:3, 3]
+    return ((metric >= bounds[0]) & (metric <= bounds[1])).all(-1)
+
+
 def shadow_map(direction, receivers, gaussians, size, padding, *, crop_casters=False, stats=None):
     if crop_casters:
-        keep = caster_mask(direction, receivers, gaussians[0], gaussians[2], size, padding)
-        gaussians = tuple(values[keep] for values in gaussians)
+        gaussians = column_casters(direction, receivers, gaussians, size, padding)
     w2c, projection, half = light_view(direction, receivers, gaussians, padding)
     depth = lite_depth(
         gaussians, w2c, projection, size, half.tolist(), 0.0, orthographic=True

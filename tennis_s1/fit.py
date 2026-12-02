@@ -20,7 +20,7 @@ from train import get_envmap_dirs, get_masked_tv_loss, get_tv_loss
 from utils.loss_utils import ssim
 
 from tennis_s1.bake import ambient_visibility, load_volume
-from tennis_s1.inputs import captured_cameras, digest, object_id
+from tennis_s1.inputs import captured_cameras, digest, object_id, read_json
 from tennis_s1.optics import OPACITY_THRESHOLD
 from tennis_s1.state import checkpoint_source, freeze, geometry_id, load_state, restore_model, restore_rng, rng_state, save_state
 from tennis_s1.timing import Timings
@@ -52,6 +52,31 @@ def stage_limit(config, stage):
 def require_completed(saved, stage):
     if saved["iteration"] != stage_limit(saved["contract"]["config"], stage):
         raise ValueError(f"The {stage} stage is incomplete")
+
+
+def check_resume(prior, identity, extension):
+    expected = identity
+    if extension is not None:
+        ref = extension["request"]
+        if digest(ref["path"]) != ref["sha256"]:
+            raise ValueError("The prior benchmark request hash changed")
+        earlier = read_json(ref["path"], "tennis_s1_request_v1")
+        old, current = earlier["config"], identity["config"]
+        if identity["stage"] != "geometry" or old["mode"] != "benchmark" or current["mode"] != "benchmark":
+            raise ValueError("Only geometry benchmarks can extend their target")
+        old_limit = stage_limit(old, "geometry")
+        if not (earlier["stop_after_step"] == prior["iteration"] == old_limit < stage_limit(current, "geometry")):
+            raise ValueError("The geometry extension must resume its completed prior benchmark")
+        # The launcher has already verified the parent runtime and the shared
+        # native build. Match every training option except the declared stop.
+        limits = {**current["benchmark_limits"], "geometry": old_limit}
+        prior_config = {**current, "benchmark_limits": limits,
+                        "runtime_lock_sha256": extension["runtime"]["sha256"]}
+        if old != prior_config:
+            raise ValueError("The benchmark extension changed a training option")
+        expected = {**identity, "config": prior_config}
+    if prior["contract_sha256"] != object_id(expected):
+        raise ValueError("Resume changed the stage, scene, schedule, bake input or capture order")
 
 
 def model_from_checkpoint(reference):
@@ -171,8 +196,7 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
     if request.get("resume"):
         ref = request["resume"]
         prior = load_state(ref["path"], ref["sha256"], stage)
-        if prior["contract_sha256"] != object_id(identity):
-            raise ValueError("Resume changed the stage, scene, schedule, bake input or capture order")
+        check_resume(prior, identity, request.get("extend_resume"))
         restore_model(model, prior, opt)
         step, sampler = prior["iteration"], prior["camera_stack"].copy()
         if len(sampler) != len(set(sampler)) or set(sampler) - set(order):
@@ -212,6 +236,7 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
     seen = []
     timing = Timings(config["mode"] == "benchmark")
     densification = []
+    opacity_resets = []
     first_dense = (opt.densify_from_iter // opt.densification_interval + 1) * opt.densification_interval
     for i in range(step + 1, end + 1):
         start = timing.start()
@@ -261,9 +286,13 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
                 if densify:
                     pruning = 20 if i > opt.opacity_reset_interval else None
                     model.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, pruning)
-                    densification.append({"step": i, "before": count, "after": len(model.get_xyz)})
+                    densification.append({
+                        "step": i, "before": count, "after": len(model.get_xyz),
+                        "size_pruning": pruning is not None,
+                    })
                 if i % opt.opacity_reset_interval == 0:
                     model.reset_opacity()
+                    opacity_resets.append(i)
             model.optimizer.step()
             model.optimizer.zero_grad(set_to_none=True)
             if geometry:
@@ -295,6 +324,6 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
         "gaussians": len(model.get_xyz), "loss": float(loss.detach()), "geometry_sha256": geometry_sha,
         "camera_ids": seen if fixture is not None or config["mode"] == "smoke" else None,
         "captures_available": len(order), "captures_used": len(set(seen)),
-        "densification": densification, "step_wall_times": timing.summary(),
+        "densification": densification, "opacity_resets": opacity_resets, "step_wall_times": timing.summary(),
         "checkpoint_sha256": digest(request["output"]),
     }

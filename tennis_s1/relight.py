@@ -19,7 +19,7 @@ from pbr.renderutils.bsdf import bsdf_pbr_specular
 from tennis_s1.bake import ambient_visibility, load_volume
 from tennis_s1.fit import fitted_shading, gbuffer, lighting_modules, model_from_checkpoint, require_completed, upstream_parameters
 from tennis_s1.inputs import digest, read_json, safe_id, synthetic_cameras
-from tennis_s1.optics import field, receiver_corners, shadow_map, visible
+from tennis_s1.optics import field, receiver_corners, shadow_map, visible, weather_box_mask
 from tennis_s1.timing import Timings
 
 
@@ -67,10 +67,11 @@ def read_receiver_plan(reference):
     return read_json(reference["path"], "tennis_s1_shadow_receivers_v1")
 
 
-def receiver_domain(shadow, gaussians):
+def receiver_domain(shadow, gaussians, plan=None):
     xyz = gaussians[0]
     if "receiver_plan" in shadow:
-        plan = read_receiver_plan(shadow["receiver_plan"])
+        if plan is None:
+            plan = read_receiver_plan(shadow["receiver_plan"])
         points = xyz.new_tensor(plan["receivers_nht"])
         if points.ndim != 2 or points.shape[1] != 3 or len(points) < 8 or not torch.isfinite(points).all():
             raise ValueError("Invalid ground receiver footprint")
@@ -158,7 +159,12 @@ def relight(request, fixture=None):
     black = torch.zeros(3, device="cuda")
     gaussians = field(model)
     shadow = request["shadow"]
-    receivers, crop = receiver_domain(shadow, gaussians)
+    plan = read_receiver_plan(shadow["receiver_plan"]) if "receiver_plan" in shadow else None
+    receivers, crop = receiver_domain(shadow, gaussians, plan)
+    casters = gaussians
+    if plan is not None and "weather_box" in plan:
+        keep = weather_box_mask(gaussians[0], plan)
+        casters = tuple(values[keep] for values in gaussians)
     bias = shadow["bias_metres"] * cfg["scene_units_per_metre"]
     if not math.isfinite(bias) or bias <= 0:
         raise ValueError("Positive cast-shadow bias required")
@@ -185,13 +191,13 @@ def relight(request, fixture=None):
                 first_dirs = dirs
                 start = timing.start()
                 maps = [
-                    shadow_map(ray, receivers, gaussians, shadow["resolution"], shadow["padding_scene_units"],
+                    shadow_map(ray, receivers, casters, shadow["resolution"], shadow["padding_scene_units"],
                                crop_casters=crop)
                     for ray in dirs
                 ]
                 group_id = light_id.rsplit("-i", 1)[0]
                 cache_builds[group_id] = cache_builds.get(group_id, 0) + 1
-                timing.stop(start, "maps_per_disk" if completed else "maps_first_disk", len(gaussians[0]))
+                timing.stop(start, "maps_per_disk" if completed else "maps_first_disk", len(casters[0]))
             if not dirs.equal(first_dirs):
                 raise ValueError("Shadow maps cannot be reused for different ray directions")
             start = timing.start()
@@ -219,4 +225,5 @@ def relight(request, fixture=None):
                 "bake_covered_px": int(arrays["bake_coverage"].sum()),
             })
     return {"gaussians": len(model.get_xyz), "completed": completed,
-            "cache_builds": cache_builds, "render_wall_times": timing.summary()}
+            "casters_before_direction_cull": len(casters[0]), "cache_builds": cache_builds,
+            "render_wall_times": timing.summary()}
