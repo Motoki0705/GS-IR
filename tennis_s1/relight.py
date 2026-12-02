@@ -17,9 +17,10 @@ from pbr.light import cube_to_dir
 from pbr.renderutils.bsdf import bsdf_pbr_specular
 
 from tennis_s1.bake import ambient_visibility, load_volume
-from tennis_s1.fit import fitted_shading, gbuffer, lighting_modules, model_from_checkpoint, upstream_parameters
-from tennis_s1.inputs import read_json, safe_id, synthetic_cameras
+from tennis_s1.fit import fitted_shading, gbuffer, lighting_modules, model_from_checkpoint, require_completed, upstream_parameters
+from tennis_s1.inputs import digest, read_json, safe_id, synthetic_cameras
 from tennis_s1.optics import field, receiver_corners, shadow_map, visible
+from tennis_s1.timing import Timings
 
 
 def linear_sky(dirs, sky):
@@ -58,6 +59,35 @@ def sun_samples(light, device):
     ):
         raise ValueError("Invalid shared sun disk")
     return directions, weights * sun_radiance
+
+
+def read_receiver_plan(reference):
+    if digest(reference["path"]) != reference["sha256"]:
+        raise ValueError("Shadow receiver plan hash mismatch")
+    return read_json(reference["path"], "tennis_s1_shadow_receivers_v1")
+
+
+def receiver_domain(shadow, gaussians):
+    xyz = gaussians[0]
+    if "receiver_plan" in shadow:
+        plan = read_receiver_plan(shadow["receiver_plan"])
+        points = xyz.new_tensor(plan["receivers_nht"])
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 8 or not torch.isfinite(points).all():
+            raise ValueError("Invalid ground receiver footprint")
+        return points, True
+    bounds = shadow["receiver_bounds"]
+    if bounds == "all_gaussian_centers":
+        bounds = torch.stack((xyz.amin(0), xyz.amax(0)))
+    return receiver_corners(bounds, xyz.device), False
+
+
+def light_groups(views):
+    groups = defaultdict(list)
+    for row in views:
+        key = safe_id(row["base_sample_id"])
+        light = safe_id(row["light_id"])
+        groups[light.rsplit("-i", 1)[0]].append((key, light))
+    return groups
 
 
 def edited_shading(G, volume, sky, sky_definition, directions, strengths, shadow_maps, bias, brdf_lut):
@@ -115,8 +145,7 @@ def save_image_arrays(path, arrays):
 def relight(request, fixture=None):
     cfg = request["config"]
     model, saved = model_from_checkpoint(request["material"])
-    if saved["iteration"] != saved["contract"]["schedule"]["material_steps"]:
-        raise ValueError("The material stage is incomplete")
+    require_completed(saved, "material")
     if saved["contract"]["config"] != cfg or saved["contract"]["bake_sha256"] != request["bake"]["sha256"]:
         raise ValueError("Relighting configuration differs from material fitting")
     volume = load_volume(request["bake"], saved["geometry_sha256"])
@@ -129,24 +158,19 @@ def relight(request, fixture=None):
     black = torch.zeros(3, device="cuda")
     gaussians = field(model)
     shadow = request["shadow"]
-    receiver_bounds = shadow["receiver_bounds"]
-    if receiver_bounds == "all_gaussian_centers":
-        receiver_bounds = torch.stack((gaussians[0].amin(0), gaussians[0].amax(0)))
-    receivers = receiver_corners(receiver_bounds, black.device)
+    receivers, crop = receiver_domain(shadow, gaussians)
     bias = shadow["bias_metres"] * cfg["scene_units_per_metre"]
     if not math.isfinite(bias) or bias <= 0:
         raise ValueError("Positive cast-shadow bias required")
     scene = Path(cfg["scene"])
     cameras = fixture if fixture is not None else synthetic_cameras(scene, request["split"])
-    groups = defaultdict(list)
-    for row in request["views"]:
-        key = safe_id(row["base_sample_id"])
-        light = safe_id(row["light_id"])
-        groups[light.rsplit("-i", 1)[0]].append((key, light))
+    groups = light_groups(request["views"])
     light_root = Path(request["lights"])
     sky, sky_definition = None, None
     output = Path(request["output"])
     completed = []
+    timing = Timings(cfg["mode"] == "benchmark")
+    cache_builds = {}
     for group in groups.values():
         first_dirs, maps = None, None
         for key, light_id in group:
@@ -159,12 +183,18 @@ def relight(request, fixture=None):
             dirs, strengths = sun_samples(light, black.device)
             if maps is None:
                 first_dirs = dirs
+                start = timing.start()
                 maps = [
-                    shadow_map(ray, receivers, gaussians, shadow["resolution"], shadow["padding_scene_units"])
+                    shadow_map(ray, receivers, gaussians, shadow["resolution"], shadow["padding_scene_units"],
+                               crop_casters=crop)
                     for ray in dirs
                 ]
+                group_id = light_id.rsplit("-i", 1)[0]
+                cache_builds[group_id] = cache_builds.get(group_id, 0) + 1
+                timing.stop(start, "maps_per_disk" if completed else "maps_first_disk", len(gaussians[0]))
             if not dirs.equal(first_dirs):
                 raise ValueError("Shadow maps cannot be reused for different ray directions")
+            start = timing.start()
             camera = cameras[key].camera(cfg["long_side"])
             G = gbuffer(camera, model, pipe, black)
             arrays = edited_shading(G, volume, sky, sky_definition, dirs, strengths, maps, bias, brdf_lut)
@@ -181,9 +211,12 @@ def relight(request, fixture=None):
                 raise ValueError(f"{key}/{light_id}: no shared camera and shadow-map support")
             name = f"{key}--{light_id}.npz"
             save_image_arrays(output / name, arrays if request["qa"] else {"linear": arrays["linear"]})
+            kind = "qa_view" if request["qa"] else "edited_view"
+            timing.stop(start, kind if completed else "first_view", len(gaussians[0]))
             completed.append({
                 "base_sample_id": key, "light_id": light_id, "output": name,
                 "supported_px": int(supported.sum()), "shadow_covered_px": int(coverage.sum()),
                 "bake_covered_px": int(arrays["bake_coverage"].sum()),
             })
-    return {"gaussians": len(model.get_xyz), "completed": completed}
+    return {"gaussians": len(model.get_xyz), "completed": completed,
+            "cache_builds": cache_builds, "render_wall_times": timing.summary()}

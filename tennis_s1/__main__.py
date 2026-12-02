@@ -12,14 +12,16 @@ from time import perf_counter
 
 import torch
 
-from tennis_s1.bake import bake_chunk, join_chunks
-from tennis_s1.fit import fit, model_from_checkpoint
+from tennis_s1.bake import bake_chunk, join_chunks, probe_native_bake
+from tennis_s1.fit import fit, model_from_checkpoint, require_completed
 from tennis_s1.fixture import fixture_job
 from tennis_s1.inputs import digest, read_json
 from tennis_s1.relight import relight
+from tennis_s1.shadow_probe import probe
 
 
 LIMIT_MIB = 13 * 1024
+LIMIT_RSS_KIB = 8 * 1024**2
 
 
 def sample_device():
@@ -52,6 +54,10 @@ class Measurements:
 
     def watch(self):
         while not self.done.wait(1):
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if rss > LIMIT_RSS_KIB:
+                print(f"Peak host RSS above queue contract: {rss} KiB > {LIMIT_RSS_KIB} KiB", flush=True)
+                os._exit(88)
             try:
                 used = sample_device()
             except (subprocess.SubprocessError, ValueError, RuntimeError) as error:
@@ -134,21 +140,25 @@ def main():
                     metric.update(fit(request))
                 elif stage in ("bake", "bake_probe", "bake_join"):
                     model, saved = model_from_checkpoint(request["geometry"])
-                    if saved["iteration"] != saved["contract"]["schedule"]["geometry_steps"]:
-                        raise ValueError("Baking requires completed geometry")
+                    require_completed(saved, "geometry")
                     config = saved["contract"]["config"]["bake"]
                     geometry_sha = saved["geometry_sha256"]
                     metric["gaussians"] = len(model.get_xyz)
                     if stage == "bake_probe":
-                        if saved["contract"]["config"]["mode"] != "smoke":
+                        mode = request["config"]["mode"]
+                        if mode not in ("smoke", "benchmark"):
                             raise ValueError("The bake probe is an isolated native-resolution measurement")
                         config = dict(config, resolution=64, cubemap_px=256, sh_height=256)
-                    if stage != "bake_join":
+                    if stage == "bake_probe" and mode == "benchmark":
+                        metric.update(probe_native_bake(model, geometry_sha, config, request["limit"], output))
+                    elif stage != "bake_join":
                         metric.update(bake_chunk(model, geometry_sha, config, request["start"], request["limit"], output))
                     else:
                         metric.update(join_chunks(request["chunks"], model, geometry_sha, config, output))
                 elif stage == "relight":
                     metric.update(relight(request))
+                elif stage == "shadow_probe":
+                    metric.update(probe(request))
                 else:
                     raise ValueError(f"Unknown stage {stage}")
                 metric["output_bytes"] = (

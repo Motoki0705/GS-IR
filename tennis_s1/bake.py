@@ -13,6 +13,7 @@ from utils.sh_utils import components_from_spherical_harmonics
 from tennis_s1.inputs import digest, object_id
 from tennis_s1.optics import field, lite_depth
 from tennis_s1.state import save_state
+from tennis_s1.timing import Timings
 
 
 DEGREE = 4
@@ -36,7 +37,7 @@ def grid_indices(flat, resolution):
 
 
 @torch.no_grad()
-def bake_chunk(model, geometry_sha, config, start, limit, output):
+def bake_chunk(model, geometry_sha, config, start, limit, output, *, measure=False):
     gaussians = field(model)
     xyz, _, scales, _ = gaussians
     bound, resolution, size = (config[k] for k in ("bound", "resolution", "cubemap_px"))
@@ -58,7 +59,9 @@ def bake_chunk(model, geometry_sha, config, start, limit, output):
     axes = xyz.new_tensor([0., 1., 0.])
     support = 3 * scales.amax(1)
     coefficients = []
-    for position in positions:
+    timing = Timings(measure)
+    for i, position in enumerate(positions):
+        started = timing.start()
         keep = ((xyz - position).abs() < (distance + support[:, None])).all(-1)
         local = tuple(values[keep] for values in gaussians)
         faces = []
@@ -76,6 +79,7 @@ def bake_chunk(model, geometry_sha, config, start, limit, output):
         )[0].flatten()
         open_sky = ((depth == 0) | (depth >= distance)).float()
         coefficients.append((open_sky @ basis)[:, None])
+        timing.stop(started, "warmup" if i < 8 else "cell", len(local[0]))
     coefficients = torch.stack(coefficients).cpu()
     if not torch.isfinite(coefficients).all():
         raise ValueError("Nonfinite baked coefficients")
@@ -84,7 +88,20 @@ def bake_chunk(model, geometry_sha, config, start, limit, output):
         "config": config, "start": start, "stop": stop, "total": len(occupied),
         "index": chosen.cpu(), "coefficients": coefficients,
     })
-    return {"start": start, "stop": stop, "total_occupied": len(occupied), "faces": 6 * (stop - start)}
+    return {"start": start, "stop": stop, "total_occupied": len(occupied), "faces": 6 * (stop - start),
+            "cell_wall_times": timing.summary()}
+
+
+def probe_native_bake(model, geometry_sha, config, limit, output):
+    """Time slices across the spatially sorted occupied grid without joining them."""
+    total = len(occupied_indices(model.get_xyz, config["bound"], config["resolution"]))
+    if limit < 32 or total < 5 * limit:
+        raise ValueError("Native bake probe requires five non-overlapping slices")
+    starts = [i * (total - limit) // 4 for i in range(5)]
+    return {"total_occupied": total, "config": config, "slices": [
+        bake_chunk(model, geometry_sha, config, start, limit, output / f"slice-{i}.pt", measure=True)
+        for i, start in enumerate(starts)
+    ]}
 
 
 def join_chunks(references, model, geometry_sha, config, output):

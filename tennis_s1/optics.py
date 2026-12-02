@@ -1,7 +1,7 @@
 """GS-IR lite rasterization for first supported depth and orthographic sun visibility."""
 
 from itertools import product
-from math import isfinite
+from math import isfinite, log, sqrt
 
 import torch
 import torch.nn.functional as F
@@ -9,6 +9,7 @@ from diff_gaussian_rasterization import _C
 
 
 OPACITY_THRESHOLD = 0.5
+ALPHA_SUPPORT_SIGMAS = sqrt(2 * log(255))
 
 
 def field(model):
@@ -30,15 +31,20 @@ def lite_depth(gaussians, w2c, projection, size, tan, near, *, orthographic=Fals
     return result[-1][0]
 
 
-def light_view(direction, receivers, gaussians, padding):
-    """Fit the receiver footprint in XY and start z in front of the outermost caster."""
-
+def light_axes(direction):
     direction = F.normalize(direction, dim=0)
     forward = -direction
     reference = torch.eye(3, device=direction.device)[forward.abs().argmin()]
     right = F.normalize(torch.linalg.cross(reference, forward), dim=0)
     down = torch.linalg.cross(forward, right)
-    rotation = torch.stack((right, down, forward))
+    return torch.stack((right, down, forward))
+
+
+def light_view(direction, receivers, gaussians, padding):
+    """Fit the receiver footprint in XY and start z in front of the outermost caster."""
+
+    rotation = light_axes(direction)
+    forward = rotation[2]
     footprint = receivers @ rotation.T
     pad = float(padding)
     if not isfinite(pad) or pad <= 0:
@@ -48,8 +54,11 @@ def light_view(direction, receivers, gaussians, padding):
     xyz, _, scales, _ = gaussians
     caster_z = xyz @ forward
     support = scales.amax(1) * 3
-    start_z = torch.minimum((caster_z - support).amin(), footprint[:, 2].amin()) - pad
-    end_z = torch.maximum((caster_z + support).amax(), footprint[:, 2].amax()) + pad
+    start_z, end_z = footprint[:, 2].amin(), footprint[:, 2].amax()
+    if len(caster_z):
+        start_z = torch.minimum((caster_z - support).amin(), start_z)
+        end_z = torch.maximum((caster_z + support).amax(), end_z)
+    start_z, end_z = start_z - pad, end_z + pad
     w2c = torch.eye(4, device=direction.device)
     w2c[:3, :3] = rotation
     w2c[:2, 3] = -(high + low) * 0.5
@@ -68,21 +77,49 @@ def receiver_corners(bounds, device):
     return torch.where(corners, high, low)
 
 
-def shadow_map(direction, receivers, gaussians, size, padding):
+def caster_mask(direction, receivers, xyz, scales, size, padding):
+    """Conservatively intersect each splat with the light-facing receiver column."""
+    rotation = light_axes(direction)
+    footprint = receivers @ rotation.T
+    low, high = footprint.amin(0), footprint.amax(0)
+    centers = xyz @ rotation.T
+    # The rasterizer adds 0.3 px² of variance. Use the largest 3D sigma
+    # so that even elongated Gaussians crossing the boundary survive.
+    pitch = (high[:2] - low[:2] + 2 * padding) / size
+    scale = scales.amax(1)
+    xy_support = ALPHA_SUPPORT_SIGMAS * (scale[:, None].square() + 0.3 * pitch.square()).sqrt()
+    overlap = ((centers[:, :2] + xy_support >= low[:2] - padding)
+               & (centers[:, :2] - xy_support <= high[:2] + padding)).all(-1)
+    return overlap & (centers[:, 2] - ALPHA_SUPPORT_SIGMAS * scale <= high[2] + padding)
+
+
+def shadow_map(direction, receivers, gaussians, size, padding, *, crop_casters=False, stats=None):
+    if crop_casters:
+        keep = caster_mask(direction, receivers, gaussians[0], gaussians[2], size, padding)
+        gaussians = tuple(values[keep] for values in gaussians)
     w2c, projection, half = light_view(direction, receivers, gaussians, padding)
     depth = lite_depth(
         gaussians, w2c, projection, size, half.tolist(), 0.0, orthographic=True
     )
+    if stats is not None:
+        stats.update(casters=len(gaussians[0]), pitch_scene_units=(2 * half / size).tolist(),
+                     depth_texel_fraction=float((depth > 0).float().mean()))
     return w2c, projection, depth
 
 
-def visible(points, light_map, bias):
+def light_coordinates(points, light_map):
     w2c, projection, depth = light_map
     local = points @ w2c[:3, :3].T + w2c[:3, 3]
     xy = local[..., :2] * projection.diag()[:2]
-    pixel = ((xy + 1) * (depth.shape[0] / 2)).floor().long()
+    texel = (xy + 1) * (depth.shape[0] / 2)
     inside = (xy.abs() < 1).all(-1) & (local[..., 2] > 0) & (local[..., 2] * projection[2, 2] < 1)
-    x, y = pixel.clamp(0, depth.shape[0] - 1).unbind(-1)
+    return texel, inside, local[..., 2]
+
+
+def visible(points, light_map, bias):
+    depth = light_map[2]
+    texel, inside, receiver_depth = light_coordinates(points, light_map)
+    x, y = texel.floor().long().clamp(0, depth.shape[0] - 1).unbind(-1)
     blocker = depth[y, x]
     # Coverage stays explicit so QA can see where the configured map omits a receiver.
-    return (blocker == 0) | (local[..., 2] - bias <= blocker), inside
+    return (blocker == 0) | (receiver_depth - bias <= blocker), inside

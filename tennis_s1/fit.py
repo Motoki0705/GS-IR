@@ -23,6 +23,7 @@ from tennis_s1.bake import ambient_visibility, load_volume
 from tennis_s1.inputs import captured_cameras, digest, object_id
 from tennis_s1.optics import OPACITY_THRESHOLD
 from tennis_s1.state import checkpoint_source, freeze, geometry_id, load_state, restore_model, restore_rng, rng_state, save_state
+from tennis_s1.timing import Timings
 
 
 def upstream_parameters(constructor):
@@ -36,6 +37,21 @@ def optimizer_args(schedule):
     opt.iterations = schedule["geometry_steps"] + schedule["material_steps"]
     opt.position_lr_max_steps = schedule["geometry_steps"]
     return opt
+
+
+def stage_limit(config, stage):
+    total = config["schedule"][f"{stage}_steps"]
+    if config["mode"] == "benchmark":
+        limit = config["benchmark_limits"][stage]
+        if not isinstance(limit, int) or not 1 <= limit < total:
+            raise ValueError(f"Invalid benchmark limit for {stage}: {limit}")
+        return limit
+    return total
+
+
+def require_completed(saved, stage):
+    if saved["iteration"] != stage_limit(saved["contract"]["config"], stage):
+        raise ValueError(f"The {stage} stage is incomplete")
 
 
 def model_from_checkpoint(reference):
@@ -95,17 +111,18 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
     if stage not in ("geometry", "material"):
         raise ValueError("Invalid fit stage")
     geometry = stage == "geometry"
-    target = schedule[f"{stage}_steps"]
-    if config["mode"] == "production" and (schedule != {"geometry_steps": 30_000, "material_steps": 10_000}
+    target = stage_limit(config, stage)
+    full_captures = config["mode"] in ("production", "benchmark")
+    if full_captures and (schedule != {"geometry_steps": 30_000, "material_steps": 10_000}
                                             or config["long_side"] is not None):
-        raise ValueError("Production expects the native images and approved 30k + 10k schedule")
+        raise ValueError("Full-capture modes expect the native images and approved 30k + 10k schedule")
     if min(schedule.values()) <= 0 or config["lighting"]["fit_cubemap_px"] < 64:
         raise ValueError("Invalid schedule or fitted light resolution")
     if fixture is None:
         scene = Path(config["scene"])
         split, extent = captured_cameras(scene)
         capture_ids = config["capture_ids"]
-        if (config["mode"] == "production" and capture_ids is not None) or config["mode"] not in ("production", "smoke"):
+        if (full_captures and capture_ids is not None) or config["mode"] not in ("production", "smoke", "benchmark"):
             raise ValueError("Invalid capture subset for the selected mode")
         captures = split["train"]
         pc = None
@@ -136,10 +153,8 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
 
     if not geometry:
         first = checkpoint_source(request, "geometry")
-        if (
-            first["iteration"] != schedule["geometry_steps"] or first["contract"]["schedule"] != schedule
-            or first["contract"]["config"] != config
-        ):
+        require_completed(first, "geometry")
+        if first["contract"]["schedule"] != schedule or first["contract"]["config"] != config:
             raise ValueError("Material fitting requires matching completed geometry")
         source_hash = first["geometry_sha256"]
         volume = load_volume(request["bake"], source_hash)
@@ -195,7 +210,13 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
 
     black = torch.zeros(3, device="cuda")
     seen = []
+    timing = Timings(config["mode"] == "benchmark")
+    densification = []
+    first_dense = (opt.densify_from_iter // opt.densification_interval + 1) * opt.densification_interval
     for i in range(step + 1, end + 1):
+        start = timing.start()
+        count = len(model.get_xyz)
+        densify = geometry and opt.densify_from_iter < i < opt.densify_until_iter and i % opt.densification_interval == 0
         if not sampler:
             sampler = order.copy()
         key = sampler.pop(random.randrange(len(sampler)))
@@ -237,9 +258,10 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
                 mask, radii = output["visibility_filter"], output["radii"]
                 model.max_radii2D[mask] = torch.maximum(model.max_radii2D[mask], radii[mask])
                 model.add_densification_stats(output["viewspace_points"], mask)
-                if i > opt.densify_from_iter and i % opt.densification_interval == 0:
+                if densify:
                     pruning = 20 if i > opt.opacity_reset_interval else None
                     model.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, pruning)
+                    densification.append({"step": i, "before": count, "after": len(model.get_xyz)})
                 if i % opt.opacity_reset_interval == 0:
                     model.reset_opacity()
             model.optimizer.step()
@@ -251,6 +273,19 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
                 light_optimizer.zero_grad(set_to_none=True)
                 light.clamp_(min=0)
 
+        if i <= step + (40 if geometry else 20):
+            group = "warmup"
+        elif densify:
+            group = "densification_updates"
+        elif not geometry:
+            group = "material"
+        elif i < first_dense:
+            group = "before_first_densification"
+        elif i < first_dense + opt.densification_interval:
+            group = "after_first_densification"
+        else:
+            group = "later_densification"
+        timing.stop(start, group, count)
         if fixture_snapshot is not None and i == fixture_snapshot[0]:
             checkpoint(fixture_snapshot[1], i)
 
@@ -259,5 +294,7 @@ def fit(request, fixture=None, *, fixture_snapshot=None):
         "first_step": step + 1, "last_step": end, "steps": end - step,
         "gaussians": len(model.get_xyz), "loss": float(loss.detach()), "geometry_sha256": geometry_sha,
         "camera_ids": seen if fixture is not None or config["mode"] == "smoke" else None,
+        "captures_available": len(order), "captures_used": len(set(seen)),
+        "densification": densification, "step_wall_times": timing.summary(),
         "checkpoint_sha256": digest(request["output"]),
     }
