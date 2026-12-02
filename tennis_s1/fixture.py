@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from scipy.spatial.transform import Rotation
 import torch
 
 from scene.gaussian_model import GaussianModel
@@ -116,6 +117,39 @@ def analytic_shadows(model, post_count, report):
                 raise ValueError(f"Wrong shadow profile: {report[-1]}")
 
 
+def state_equal(expected, actual):
+    if isinstance(expected, torch.Tensor):
+        return expected.dtype == actual.dtype and torch.equal(expected.detach().cpu(), actual.detach().cpu())
+    if isinstance(expected, dict):
+        return expected.keys() == actual.keys() and all(state_equal(x, actual[k]) for k, x in expected.items())
+    if isinstance(expected, (tuple, list)):
+        return len(expected) == len(actual) and all(state_equal(x, y) for x, y in zip(expected, actual, strict=True))
+    return type(expected) is type(actual) and expected == actual
+
+
+def rendered_covariance(captured):
+    log_scale, wxyz = (x.detach().cpu().numpy() for x in captured[4:6])
+    rotation = Rotation.from_quat(wxyz, scalar_first=True).as_matrix()
+    world_axes = rotation * np.exp(log_scale.astype(np.float64))[:, None, :]
+    return world_axes @ world_axes.swapaxes(-1, -2)
+
+
+def compare_resume(snapshot, resumed, control):
+    actual, expected = resumed["gaussians"], control["gaussians"]
+    differences = [float((x.detach() - y.detach()).abs().max()) for x, y in zip(actual[1:11], expected[1:11], strict=True)]
+    covariance, reference = rendered_covariance(actual), rendered_covariance(expected)
+    covariance_error = np.linalg.norm(covariance - reference, axis=(1, 2))
+    reference_norm = np.linalg.norm(reference, axis=(1, 2))
+    return {
+        "resume_max_parameter_error": max(differences),
+        "resume_max_noncovariance_parameter_error": max(differences[:3] + differences[5:]),
+        "resume_covariance_relative_error": float(np.max(covariance_error / reference_norm)),
+        "resume_camera_stack_matches": resumed["camera_stack"] == control["camera_stack"],
+        "resume_rng_matches": state_equal(resumed["rng"], control["rng"]),
+        "snapshot_iteration": snapshot["iteration"],
+    }
+
+
 def fixture_job(request, measured):
     out = Path(request["output"])
     out.mkdir(parents=True, exist_ok=False)
@@ -154,14 +188,31 @@ def fixture_job(request, measured):
         return {**request, "stage": "geometry", "output": path, "stop_after_step": steps, "resume": resume}
 
     with measured("geometry-resume") as journal:
-        journal["first"] = fit(geometry_run(partial, 1), fixture)
-        journal["resumed"] = fit(geometry_run(final, cfg["schedule"]["geometry_steps"], reference(partial)), fixture)
-        journal["control"] = fit(geometry_run(straight, cfg["schedule"]["geometry_steps"]), fixture)
+        end = cfg["schedule"]["geometry_steps"]
+        journal["control"] = fit(geometry_run(straight, end), fixture, fixture_snapshot=(1, partial))
+        snapshot = reference(partial, "geometry")
+        journal["snapshot_sha256"] = snapshot["sha256"]
+        restore, saved = model_from_checkpoint(snapshot)
+        journal["restore_exact"] = state_equal(saved["gaussians"], restore.capture())
+        if not journal["restore_exact"]:
+            raise ValueError("Geometry checkpoint tensors or Adam buffers changed while loading")
+        del restore
+        journal["resumed"] = fit(geometry_run(final, end, snapshot), fixture)
         left, right = (load_state(pt, digest(pt), "geometry") for pt in (final, straight))
-        journal["resume_max_parameter_error"] = max(
-            float((x - y).abs().max()) for x, y in zip(left["gaussians"][1:11], right["gaussians"][1:11], strict=True)
-        )
-        if journal["resume_max_parameter_error"] > 2e-5 or left["camera_stack"] != right["camera_stack"]:
+        journal.update(compare_resume(saved, left, right))
+        loss_difference = abs(journal["resumed"]["loss"] - journal["control"]["loss"])
+        journal["resume_loss_error"] = loss_difference
+        # CUDA gradient accumulation can move the numerically underdetermined
+        # quaternion of an almost isotropic Gaussian. Guard the world covariance
+        # after the update and require every saved raw parameter to load exactly.
+        if (
+            journal["resume_max_noncovariance_parameter_error"] > 2e-5
+            or journal["resume_covariance_relative_error"] > 1e-4
+            or not journal["resume_camera_stack_matches"]
+            or not journal["resume_rng_matches"]
+            or loss_difference > 1e-6
+            or journal["resumed"]["camera_ids"] != journal["control"]["camera_ids"][1:]
+        ):
             raise ValueError("Geometry resume changed the optimization trajectory")
 
     geometry_sha = left["geometry_sha256"]

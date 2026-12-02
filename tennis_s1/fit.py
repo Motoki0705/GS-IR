@@ -89,7 +89,7 @@ def fitted_shading(g, volume, light, irradiance, brdf_lut):
     return image * alpha
 
 
-def fit(request, fixture=None):
+def fit(request, fixture=None, *, fixture_snapshot=None):
     stage = request["stage"]
     config, schedule = request["config"], request["config"]["schedule"]
     if stage not in ("geometry", "material"):
@@ -176,6 +176,23 @@ def fit(request, fixture=None):
     end = request["stop_after_step"]
     if not isinstance(end, int) or not 0 <= step < end <= target:
         raise ValueError(f"Invalid {stage} range {step}..{end} for total {target}")
+    if fixture_snapshot is not None and (fixture is None or not step < fixture_snapshot[0] < end):
+        raise ValueError("A smoke snapshot must be inside a fixture run")
+
+    def checkpoint(path, iteration):
+        geometry_sha = geometry_id(model)
+        if not geometry and geometry_sha != source_hash:
+            raise RuntimeError("Material fitting modified the frozen geometry")
+        value = {
+            "schema": "tennis_s1_checkpoint_v1", "stage": stage, "iteration": iteration,
+            "contract": identity, "contract_sha256": object_id(identity), "geometry_sha256": geometry_sha,
+            "gaussians": model.capture(), "camera_stack": sampler, "rng": rng_state(),
+        }
+        if not geometry:
+            value.update(cubemap=light.state_dict(), irradiance=irradiance.state_dict(), light_optimizer=light_optimizer.state_dict())
+        save_state(path, value)
+        return geometry_sha
+
     black = torch.zeros(3, device="cuda")
     seen = []
     for i in range(step + 1, end + 1):
@@ -234,17 +251,10 @@ def fit(request, fixture=None):
                 light_optimizer.zero_grad(set_to_none=True)
                 light.clamp_(min=0)
 
-    geometry_sha = geometry_id(model)
-    if not geometry and geometry_sha != source_hash:
-        raise RuntimeError("Material fitting modified the frozen geometry")
-    value = {
-        "schema": "tennis_s1_checkpoint_v1", "stage": stage, "iteration": end,
-        "contract": identity, "contract_sha256": object_id(identity), "geometry_sha256": geometry_sha,
-        "gaussians": model.capture(), "camera_stack": sampler, "rng": rng_state(),
-    }
-    if not geometry:
-        value.update(cubemap=light.state_dict(), irradiance=irradiance.state_dict(), light_optimizer=light_optimizer.state_dict())
-    save_state(request["output"], value)
+        if fixture_snapshot is not None and i == fixture_snapshot[0]:
+            checkpoint(fixture_snapshot[1], i)
+
+    geometry_sha = checkpoint(request["output"], end)
     return {
         "first_step": step + 1, "last_step": end, "steps": end - step,
         "gaussians": len(model.get_xyz), "loss": float(loss.detach()), "geometry_sha256": geometry_sha,

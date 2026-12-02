@@ -4,9 +4,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import numpy as np
 import torch
 
 from scene.gaussian_model import GaussianModel
+from tennis_s1.fixture import rendered_covariance
 from tennis_s1.inputs import digest, object_id
 from tennis_s1.state import load_state, save_state
 from utils.general_utils import get_expon_lr_func
@@ -41,3 +43,14 @@ class CheckpointTest(unittest.TestCase):
         self.assertIs(type(adam["param_groups"][0]["lr"]), float)
         self.assertEqual(adam["param_groups"][0]["lr"], expected)
         self.assertEqual(adam["state"][0]["step"].item(), 1)
+
+
+    def test_world_covariance_distinguishes_physical_shape_changes(self):
+        scales = torch.tensor([[0.04, 0.04, 0.04], [0.07, 0.04, 0.03]]).log()
+        identity = torch.tensor([[1.0, 0, 0, 0]]).repeat(2, 1)
+        quarter_turn = torch.tensor([[1.0, 0, 0, 1.0]]).repeat(2, 1)
+        before = rendered_covariance((None,) * 4 + (scales, identity))
+        after = rendered_covariance((None,) * 4 + (scales, quarter_turn))
+        np.testing.assert_allclose(before[0], after[0], atol=1e-12)
+        np.testing.assert_allclose(after[1].diagonal(), [0.04**2, 0.07**2, 0.03**2], rtol=1e-6)
+        self.assertFalse(np.allclose(before[1], after[1]))
