@@ -38,7 +38,8 @@ namespace FORWARD
 		float* out_color,
 		float* out_opacity,
 		float* out_depth,
-		bool argmax_depth);
+		bool argmax_depth,
+		float depth_opacity_threshold);
 
 	// Perform initial steps for each Gaussian prior to rasterization.
 	void preprocess(int P, int D, int M,
@@ -66,7 +67,9 @@ namespace FORWARD
 		uint32_t* tiles_touched,
 		const dim3 grid,
 		const bool prefiltered,
-		const bool cubemap);
+		const bool cubemap,
+		const bool orthographic,
+		const float near_plane);
 
 	// Main rasterization method.
 	void render(
@@ -95,7 +98,8 @@ namespace FORWARD
 		float* out_roughness,
 		float* out_metallic,
 		const bool argmax_depth,
-		const bool inference);
+		const bool inference,
+		const float depth_opacity_threshold);
 	
 	void depthToNormal(
 		const dim3 grid,
@@ -103,6 +107,8 @@ namespace FORWARD
 		const int W, const int H,
 		const float focal_x,
 		const float focal_y,
+		const float cx,
+		const float cy,
 		const float* viewmatrix,
 		const float* depthMap,
 		float* normalMap);

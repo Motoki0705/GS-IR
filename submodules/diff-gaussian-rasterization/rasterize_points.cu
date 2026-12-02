@@ -52,7 +52,10 @@ LiteRasterizeGaussiansCUDA(
     const int image_width,
 	const int degree,
 	const bool prefiltered,
-	const bool argmax_depth
+	const bool argmax_depth,
+	const bool orthographic,
+	const float near_plane,
+	const float depth_opacity_threshold
 ) {
 	if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
 		AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -111,7 +114,8 @@ LiteRasterizeGaussiansCUDA(
 			out_color.contiguous().data<float>(),
 			out_opacity.contiguous().data<float>(),
 			out_depth.contiguous().data<float>(),
-			radii.contiguous().data<int>());
+			radii.contiguous().data<int>(),
+			orthographic, near_plane, depth_opacity_threshold);
   	}
   	return std::make_tuple(
 		rendered,
@@ -150,7 +154,9 @@ RasterizeGaussiansCUDA(
 	const bool prefiltered,
 	const bool argmax_depth,
 	const bool inference,
-	const bool debug
+	const bool debug,
+	const float near_plane,
+	const float depth_opacity_threshold
 ) {
 	if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
 		AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -223,7 +229,7 @@ RasterizeGaussiansCUDA(
 			out_roughness.contiguous().data<float>(),
 			out_metallic.contiguous().data<float>(),
 			radii.contiguous().data<int>(),
-			debug);
+			debug, near_plane, depth_opacity_threshold);
   	}
   	return std::make_tuple(
 		rendered,
@@ -374,13 +380,15 @@ torch::Tensor depthToNormal(
 	const int width, const int height,
 	const float focal_x,
 	const float focal_y,
+	const float cx,
+	const float cy,
 	const torch::Tensor& viewmatrix,
 	const torch::Tensor& depthMap
 ) {	
 	torch::Tensor normalMap = torch::full({3, height, width}, 0.0, depthMap.options());
 
 	CudaRasterizer::Rasterizer::depthToNormal(
-		width, height, focal_x, focal_y,
+		width, height, focal_x, focal_y, cx, cy,
 		viewmatrix.contiguous().data<float>(),
 		depthMap.contiguous().data<float>(),
 		normalMap.contiguous().data<float>()

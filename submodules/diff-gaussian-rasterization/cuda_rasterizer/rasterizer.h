@@ -32,6 +32,8 @@ namespace CudaRasterizer
 			const int width, const int height,
 			const float focal_x,
 			const float focal_y,
+			const float cx,
+			const float cy,
 			const float* viewmatrix,
 			const float* depthMap,
 			float* normalMap);
@@ -60,7 +62,10 @@ namespace CudaRasterizer
 			float* out_color,
 			float* out_opacity,
 			float* out_depth,
-			int* radii = nullptr);
+			int* radii,
+			bool orthographic,
+			float near_plane,
+			float depth_opacity_threshold);
 
 		static int forward(
 			std::function<char* (size_t)> geometryBuffer,
@@ -95,8 +100,10 @@ namespace CudaRasterizer
 			float* out_albedo,
 			float* out_roughness,
 			float* out_metallic,
-			int* radii = nullptr,
-			bool debug = false);
+			int* radii,
+			bool debug,
+			float near_plane,
+			float depth_opacity_threshold);
 
 		static void backward(
 			const int P, int D, int M, int R,

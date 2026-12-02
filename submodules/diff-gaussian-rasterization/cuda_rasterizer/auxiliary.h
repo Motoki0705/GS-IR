@@ -142,7 +142,8 @@ __forceinline__ __device__ bool in_frustum(
 	const float* viewmatrix,	// [4, 4]
 	const float* projmatrix,	// [4, 4]
 	const bool prefiltered,
-	float3& p_view)
+	float3& p_view,
+	const float near_plane = 0.2f)
 {
 	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
 
@@ -152,7 +153,7 @@ __forceinline__ __device__ bool in_frustum(
 	// float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
 	p_view = transformPoint4x3(p_orig, viewmatrix);
 
-	if (p_view.z <= 0.2f)// || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))
+	if (p_view.z <= near_plane)// || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))
 	{
 		if (prefiltered)
 		{

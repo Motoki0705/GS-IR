@@ -31,6 +31,7 @@ def render(
     inference: bool = False,
     pad_normal: bool = False,
     derive_normal: bool = False,
+    depth_opacity_threshold: float = 0.0,
 ) -> Dict:
     """
     Render the scene.
@@ -51,6 +52,7 @@ def render(
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
+    K = getattr(viewpoint_camera, "K", None)
     raster_settings = GaussianRasterizationSettings(
         image_height=int(viewpoint_camera.image_height),
         image_width=int(viewpoint_camera.image_width),
@@ -66,6 +68,9 @@ def render(
         debug=pipe.debug,
         inference=inference,
         argmax_depth=False,
+        near_plane=viewpoint_camera.znear if K is not None else 0.2,
+        depth_opacity_threshold=depth_opacity_threshold,
+        principal_point=tuple(float(v) for v in K[:2, 2]) if K is not None else None,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
@@ -135,6 +140,9 @@ def render(
 
     normal_mask = (normal_map != 0).all(0, keepdim=True)
     normal_from_depth_mask = (normal_map_from_depth != 0).all(0)
+    if K is not None:
+        normal_mask = (normal_map != 0).any(0, keepdim=True)
+        normal_from_depth_mask = (normal_map_from_depth != 0).any(0)
     if pad_normal:
         opacity_map = torch.where(  # NOTE: a trick to filter out 1 / 255
             opacity_map < 0.004,

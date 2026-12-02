@@ -40,6 +40,9 @@ class GaussianRasterizationSettings(NamedTuple):
     debug: bool
     inference: bool
     argmax_depth: bool
+    near_plane: float = 0.2
+    depth_opacity_threshold: float = 0.0
+    principal_point: Optional[Tuple[float, float]] = None
 
 
 class _RasterizeGaussians(torch.autograd.Function):
@@ -96,6 +99,8 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.argmax_depth,
             raster_settings.inference,
             raster_settings.debug,
+            raster_settings.near_plane,
+            raster_settings.depth_opacity_threshold,
         )
 
         # Invoke C++/CUDA rasterizer
@@ -405,11 +410,15 @@ class GaussianRasterizer(nn.Module):
             # # NOTE: trick to smooth depth for better normal
             # depth_filter = depth
             depth_filter = kornia.filters.median_blur(depth[None, ...], (3, 3))[0]
-            normal_from_depth = _C.depth_to_normal(
+            cx, cy = raster_settings.principal_point or (
+                raster_settings.image_width / 2, raster_settings.image_height / 2
+            )
+            normal_from_depth = _C.depth_to_normal_pinhole(
                 raster_settings.image_width,
                 raster_settings.image_height,
                 focal_x,
                 focal_y,
+                cx, cy,
                 raster_settings.viewmatrix,
                 depth_filter,
             )

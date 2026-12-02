@@ -26,6 +26,15 @@ def _get_plugin():
     if _cached_plugin is not None:
         return _cached_plugin
 
+    try:
+        import renderutils_plugin
+    except ModuleNotFoundError as exc:
+        if exc.name != "renderutils_plugin" or os.getenv("GSIR_REQUIRE_COMPILED_PBR") == "1":
+            raise
+    else:
+        _cached_plugin = renderutils_plugin
+        return _cached_plugin
+
     # Make sure we can find the necessary compiler and libary binaries.
     if os.name == 'nt':
         def find_cl_path():
@@ -61,9 +70,6 @@ def _get_plugin():
         'c_src/common.cpp',
         'c_src/torch_bindings.cpp'
     ]
-
-    # Some containers set this to contain old architectures that won't compile. We only need the one installed in the machine.
-    os.environ['TORCH_CUDA_ARCH_LIST'] = ''
 
     # Try to detect if a stray lock file is left in cache directory and show a warning. This sometimes happens on Windows if the build is interrupted at just the right moment.
     try:

@@ -35,7 +35,10 @@ LiteRasterizeGaussiansCUDA(
     const int image_width,
 	const int degree,
 	const bool prefiltered,
-	const bool argmax_depth);
+	const bool argmax_depth,
+	const bool orthographic,
+	const float near_plane,
+	const float depth_opacity_threshold);
 	
 std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
 	torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -64,7 +67,9 @@ RasterizeGaussiansCUDA(
 	const bool prefiltered,
 	const bool argmax_depth,
 	const bool inference,
-	const bool debug);
+	const bool debug,
+	const float near_plane,
+	const float depth_opacity_threshold);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
 	torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -109,5 +114,7 @@ torch::Tensor depthToNormal(
 	const int width, const int height,
 	const float focal_x,
 	const float focal_y,
+	const float cx,
+	const float cy,
 	const torch::Tensor& viewmatrix,
 	const torch::Tensor& depthMap);

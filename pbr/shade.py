@@ -115,7 +115,10 @@ def pbr_shading(
     metallic: Optional[torch.Tensor] = None,
     brdf_lut: Optional[torch.Tensor] = None,
     background: Optional[torch.Tensor] = None,
+    linear_output: bool = False,
 ) -> Dict:
+    if linear_output and (tone or gamma):
+        raise ValueError("Linear rendering cannot apply a display transform")
     H, W, _ = normals.shape
     if background is None:
         background = torch.zeros_like(normals)  # [H, W, 3]
@@ -177,12 +180,12 @@ def pbr_shading(
 
     render_rgb = diffuse_rgb + specular_rgb  # [1, H, W, 3]
 
-    render_rgb = render_rgb.squeeze()  # [H, W, 3]
+    render_rgb = render_rgb[0]  # [H, W, 3]
 
     if tone:
         # Tone Mapping
         render_rgb = aces_film(render_rgb)
-    else:
+    elif not linear_output:
         render_rgb = render_rgb.clamp(min=0.0, max=1.0)
 
     ### NOTE: close `gamma` will cause better resuls in novel view synthesis but wrose relighting results.

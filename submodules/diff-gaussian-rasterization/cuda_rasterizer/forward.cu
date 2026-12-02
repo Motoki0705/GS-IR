@@ -78,7 +78,7 @@ __device__ glm::vec3 computeColorFromSH(
 }
 
 // Forward version of 2D covariance matrix computation
-__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix)
+__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix, bool orthographic)
 {
 	// The following models the steps outlined by equations 29
 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
@@ -86,17 +86,19 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	// Transposes used to account for row-/column-major conventions.
 	float3 t = transformPoint4x3(mean, viewmatrix);
 
-	const float limx = 1.3f * tan_fovx;
-	const float limy = 1.3f * tan_fovy;
-	const float txtz = t.x / t.z;
-	const float tytz = t.y / t.z;
-	t.x = min(limx, max(-limx, txtz)) * t.z;
-	t.y = min(limy, max(-limy, tytz)) * t.z;
-
-	glm::mat3 J = glm::mat3(
-		focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
-		0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
-		0, 0, 0);
+	glm::mat3 J;
+	if (orthographic) {
+		J = glm::mat3(focal_x, 0, 0, 0, focal_y, 0, 0, 0, 0);
+	} else {
+		const float limx = 1.3f * tan_fovx;
+		const float limy = 1.3f * tan_fovy;
+		t.x = min(limx, max(-limx, t.x / t.z)) * t.z;
+		t.y = min(limy, max(-limy, t.y / t.z)) * t.z;
+		J = glm::mat3(
+			focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
+			0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
+			0, 0, 0);
+	}
 
 	glm::mat3 W = glm::mat3(
 		viewmatrix[0], viewmatrix[4], viewmatrix[8],
@@ -186,7 +188,9 @@ __global__ void preprocessCUDA(
 	uint32_t* tiles_touched,
 	const dim3 grid,
 	const bool prefiltered,
-	const bool cubemap)
+	const bool cubemap,
+	const bool orthographic,
+	const float near_plane)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -199,7 +203,7 @@ __global__ void preprocessCUDA(
 
 	// Perform near culling, quit if outside.
 	float3 p_view;
-	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view, near_plane))
 		return;
 
 	// Transform point by projecting
@@ -222,7 +226,7 @@ __global__ void preprocessCUDA(
 	}
 
 	// Compute 2D screen-space covariance matrix
-	const float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+	const float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix, orthographic);
 
 	// Invert covariance (EWA algorithm)
 	const float det = (cov.x * cov.z - cov.y * cov.y);
@@ -287,7 +291,8 @@ liteRenderCUDA(
 	float* __restrict__ out_color,
 	float* __restrict__ out_opacity,
 	float* __restrict__ out_depth,
-	bool argmax_depth)
+	bool argmax_depth,
+	float depth_opacity_threshold)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -322,6 +327,7 @@ liteRenderCUDA(
 	float O = 0.0f;
 	float max_weight = 0.0f;
 	float except_depth = 0.0f;
+	float first_depth = 0.0f;
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -365,6 +371,8 @@ liteRenderCUDA(
 			if (alpha < 1.0f / 255.0f)
 				continue;
 			float test_T = T * (1 - alpha);
+            if (depth_opacity_threshold > 0 && first_depth == 0 && 1 - test_T >= depth_opacity_threshold)
+                first_depth = depth[collected_id[j]];
 			if (test_T < 0.0001f)
 			{
 				done = true;
@@ -403,7 +411,9 @@ liteRenderCUDA(
 		for (int ch = 0; ch < CHANNELS; ch++) {
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
 		}
-		if (O > 1e-6) {
+		if (depth_opacity_threshold > 0) {
+			out_depth[pix_id] = first_depth;
+		} else if (O > 1e-6) {
 			out_depth[pix_id] = argmax_depth ? except_depth : D / O; // peak selection or linear interpolation
 		} else {
 			out_depth[pix_id] = 0.0f;
@@ -442,7 +452,8 @@ renderCUDA(
 	float* __restrict__ out_roughness,
 	float* __restrict__ out_metallic,
 	bool argmax_depth,
-	bool inference)
+	bool inference,
+	float depth_opacity_threshold)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -481,6 +492,7 @@ renderCUDA(
 	float O = 0.0f;
 	float max_weight = 0.0f;
 	float except_depth = 0.0f;
+	float first_depth = 0.0f;
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -524,6 +536,8 @@ renderCUDA(
 			if (alpha < 1.0f / 255.0f)
 				continue;
 			float test_T = T * (1 - alpha);
+            if (depth_opacity_threshold > 0 && first_depth == 0 && 1 - test_T >= depth_opacity_threshold)
+                first_depth = depth[collected_id[j]];
 			if (test_T < 0.0001f) {
 				done = true;
 				continue;
@@ -583,7 +597,9 @@ renderCUDA(
 			out_roughness[pix_id] = R;
 		}
 		out_metallic[pix_id] = M;
-		if (O > 1e-6) {
+		if (depth_opacity_threshold > 0) {
+			out_depth[pix_id] = first_depth;
+		} else if (O > 1e-6) {
 			out_depth[pix_id] = argmax_depth ? except_depth : D / O;
 		} else {
 			out_depth[pix_id] = 0.0f;
@@ -614,6 +630,8 @@ depthmapToNormalCUDA(
 	int W, int H,
 	const float focal_x,
 	const float focal_y,
+	const float cx,
+	const float cy,
 	const float* __restrict__ viewmatrix,
 	const float* __restrict__ out_depth,
 	float* __restrict__ normal_from_depth)
@@ -631,8 +649,6 @@ depthmapToNormalCUDA(
 	const float depth_thresh = 0.01f;
 	const float depth = out_depth[pix_id];
 	if (depth < depth_thresh) return;
-
-	float cx = float(W) / 2.0f, cy = float(H) / 2.0f;
 
 	// filter out the edge to avoid the noise normal
 	int pad = 2;
@@ -681,7 +697,8 @@ void FORWARD::lite_render(
 	float* out_color,
 	float* out_opacity,
 	float* out_depth,
-	bool argmax_depth)
+	bool argmax_depth,
+	float depth_opacity_threshold)
 {
 	liteRenderCUDA<NUM_CHANNELS><<<grid, block>>>(
 		W, H,
@@ -697,7 +714,8 @@ void FORWARD::lite_render(
 		out_color,
 		out_opacity,
 		out_depth,
-		argmax_depth);
+		argmax_depth,
+		depth_opacity_threshold);
 }
 
 void FORWARD::render(
@@ -726,7 +744,8 @@ void FORWARD::render(
 	float* out_roughness,
 	float* out_metallic,
 	const bool argmax_depth,
-	const bool inference)
+	const bool inference,
+	const float depth_opacity_threshold)
 {
 	renderCUDA<NUM_CHANNELS><<<grid, block>>>(
 		W, H,
@@ -753,7 +772,8 @@ void FORWARD::render(
 		out_roughness,
 		out_metallic,
 		argmax_depth,
-		inference);
+		inference,
+		depth_opacity_threshold);
 }
 
 void FORWARD::preprocess(
@@ -782,7 +802,9 @@ void FORWARD::preprocess(
 	uint32_t* tiles_touched,
 	const dim3 grid,
 	const bool prefiltered,
-	const bool cubemap)
+	const bool cubemap,
+	const bool orthographic,
+	const float near_plane)
 {
 	preprocessCUDA<NUM_CHANNELS><<<(P + 255) / 256, 256>>> (
 		P, D, M,
@@ -810,7 +832,9 @@ void FORWARD::preprocess(
 		tiles_touched,
 		grid,
 		prefiltered,
-		cubemap
+		cubemap,
+		orthographic,
+		near_plane
 	);
 }
 
@@ -820,6 +844,8 @@ void FORWARD::depthToNormal(
 	const int W, int H,
 	const float focal_x,
 	const float focal_y,
+	const float cx,
+	const float cy,
 	const float* viewmatrix,
 	const float* depthMap,
 	float* normalMap) {
@@ -827,6 +853,7 @@ void FORWARD::depthToNormal(
 		W, H,
 		focal_x,
 		focal_y,
+		cx, cy,
 		viewmatrix,
 		depthMap,
 		normalMap

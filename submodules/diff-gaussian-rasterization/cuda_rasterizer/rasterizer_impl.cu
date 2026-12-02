@@ -201,6 +201,8 @@ void CudaRasterizer::Rasterizer::depthToNormal(
 	const int width, const int height,
 	const float focal_x,
 	const float focal_y,
+	const float cx,
+	const float cy,
 	const float* viewmatrix,
 	const float* depthMap,
 	float* normalMap
@@ -209,7 +211,7 @@ void CudaRasterizer::Rasterizer::depthToNormal(
 	const dim3 block(BLOCK_X, BLOCK_Y, 1);
 	FORWARD::depthToNormal(
 		tile_grid, block,
-		width, height, focal_x, focal_y,
+		width, height, focal_x, focal_y, cx, cy,
 		viewmatrix,
 		depthMap,
 		normalMap
@@ -241,7 +243,10 @@ int CudaRasterizer::Rasterizer::lite_forward(
 	float* out_color,
 	float* out_opacity,
 	float* out_depth,
-	int* radii)
+	int* radii,
+	bool orthographic,
+	float near_plane,
+	float depth_opacity_threshold)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -295,7 +300,7 @@ int CudaRasterizer::Rasterizer::lite_forward(
 		geomState.tiles_touched,
 		tile_grid,
 		prefiltered,
-		false);
+		false, orthographic, near_plane);
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
 	// E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
@@ -357,7 +362,7 @@ int CudaRasterizer::Rasterizer::lite_forward(
 		out_color,
 		out_opacity,
 		out_depth,
-		argmax_depth);
+		argmax_depth, depth_opacity_threshold);
 
 	return num_rendered;
 }
@@ -398,7 +403,9 @@ int CudaRasterizer::Rasterizer::forward(
 	float* out_roughness,	// [1, H, W]
 	float* out_metallic,	// [1, H, W]
 	int* radii,				// [P]
-	bool debug)
+	bool debug,
+	float near_plane,
+	float depth_opacity_threshold)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -454,7 +461,7 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.tiles_touched,
 		tile_grid,
 		prefiltered,
-		false
+		false, false, near_plane
 	), debug);
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -539,7 +546,7 @@ int CudaRasterizer::Rasterizer::forward(
 		out_roughness,
 		out_metallic,
 		argmax_depth,
-		inference), debug)
+		inference, depth_opacity_threshold), debug)
 
 	return num_rendered;
 }
