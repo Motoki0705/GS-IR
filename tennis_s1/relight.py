@@ -25,7 +25,9 @@ from tennis_s1.optics import field, receiver_corners, shadow_map, visible
 def linear_sky(dirs, sky):
     axis = dirs.new_tensor(sky["axis_in_nht_scene"])
     scale = sky["scale"]
-    return (scale * (1 + (dirs @ axis).clamp(-1, 1)))[..., None].expand_as(dirs)
+    up = (dirs @ axis).clamp(-1, 1)
+    value = torch.where(up >= 0, scale * (1 + up), 0)
+    return value[..., None].expand_as(dirs)
 
 
 def sky_light(sky, pixels):

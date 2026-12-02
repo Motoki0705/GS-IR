@@ -64,10 +64,10 @@ def gbuffer(camera, model, pipe, black):
     rays = camera.pinhole_rays()
     points = camera.camera_center + rays * depth
     view = -F.normalize(rays, dim=-1)
-    albedo_quality = output["albedo_map"].permute(1, 2, 0) / alpha.clamp_min(1e-6)
+    albedo = output["albedo_map"].permute(1, 2, 0) / alpha.clamp_min(1e-6)
     roughness = 0.04 + 0.96 * output["roughness_map"].permute(1, 2, 0) / alpha.clamp_min(1e-6)
     metal = output["metallic_map"].permute(1, 2, 0) / alpha.clamp_min(1e-6)
-    return normals, points, view, alpha, support, albedo_quality, roughness.clamp(0.04, 1), metal.clamp(0, 1)
+    return normals, points, view, alpha, support, albedo, roughness.clamp(0.04, 1), metal.clamp(0, 1)
 
 
 def linear_srgb(image):

@@ -34,7 +34,6 @@ def sample_device():
 
 class Measurements:
     def __init__(self, output):
-        self.path = output
         self.output = output.open("x")
         self.peak = 0
         self.done = Event()
@@ -101,7 +100,8 @@ class Measurements:
 
     def close(self):
         self.done.set()
-        self.thread.join(timeout=5)
+        if hasattr(self, "thread"):
+            self.thread.join(timeout=5)
         self.output.close()
 
 
@@ -120,12 +120,12 @@ def main():
         raise RuntimeError("Expected a single CUDA sm_120 device")
     args.metrics.parent.mkdir(parents=True, exist_ok=True)
     measurements = Measurements(args.metrics)
-    measurements.start()
-    output = Path(request["output"])
-    if output.exists():
-        raise FileExistsError(output)
-    stage = request["stage"]
     try:
+        measurements.start()
+        output = Path(request["output"])
+        if output.exists():
+            raise FileExistsError(output)
+        stage = request["stage"]
         if stage == "fixture":
             fixture_job(request, measurements.stage)
         else:
