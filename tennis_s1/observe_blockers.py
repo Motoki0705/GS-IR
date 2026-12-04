@@ -268,21 +268,23 @@ def main():
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--nht-only", action="store_true", help="Render references for a completed capture scan")
     parser.add_argument("--nht-reference-command", nargs=REMAINDER, required=True)
     args = parser.parse_args()
     if (not os.environ.get("TENNIS_RUN_ID") or os.environ.get("GSIR_REQUIRE_COMPILED_PBR") != "1"
             or torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (12, 0)):
         raise ValueError("The diagnosis requires the managed CUDA queue")
-    request = read_json(args.request, "tennis_s1_request_v1")
-    reference = read_json(args.probe, "tennis_s1_shadow_box_probe_v1")
     args.output.mkdir(parents=True, exist_ok=False)
     measures = Measurements(args.output / "metrics.jsonl")
     try:
         measures.start()
-        with measures.stage("capture_observation") as metric:
-            metric.update(input_request_sha256=digest(args.request), input_probe_sha256=digest(args.probe))
-            observe(request, reference, args.output, metric)
-        torch.cuda.empty_cache()
+        if not args.nht_only:
+            request = read_json(args.request, "tennis_s1_request_v1")
+            reference = read_json(args.probe, "tennis_s1_shadow_box_probe_v1")
+            with measures.stage("capture_observation") as metric:
+                metric.update(input_request_sha256=digest(args.request), input_probe_sha256=digest(args.probe))
+                observe(request, reference, args.output, metric)
+            torch.cuda.empty_cache()
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment.pop("TORCH_EXTENSIONS_DIR", None)
