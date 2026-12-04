@@ -156,7 +156,11 @@ def main():
                     else:
                         metric.update(join_chunks(request["chunks"], model, geometry_sha, config, output))
                 elif stage == "relight":
-                    metric.update(relight(request))
+                    if "floor_receivers" in request:
+                        from tennis_s1.floor_irradiance import evaluate_floor_irradiance
+                        metric.update(evaluate_floor_irradiance(request))
+                    else:
+                        metric.update(relight(request))
                 elif stage == "shadow_probe":
                     metric.update(probe(request))
                 else:
