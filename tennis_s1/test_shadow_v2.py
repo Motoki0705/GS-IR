@@ -4,6 +4,7 @@ import unittest
 
 import torch
 
+from tennis_s1.optics import visible, with_floor_depth_bias
 from tennis_s1.shadow_v2 import FLOATING, NET_POST, PERIMETER, SELF_SHADOW, TALL, caster_classes, summarize_post
 
 
@@ -33,3 +34,19 @@ class ShadowV2Test(unittest.TestCase):
         self.assertTrue(summarize_post([profile], 6.399, 0.05)["pass"])
         profile["visibility"] = [1, 0, 0, 0, 0, 0, 0]
         self.assertFalse(summarize_post([profile], 6.399, 0.05)["pass"])
+
+    def test_depth_bias_includes_floor_slope_and_preserves_empty_texels(self):
+        view, projection = torch.eye(4), torch.eye(4)
+        projection[1, 1] = 2.0
+        projection[2, 2] = 0.1
+        depth = torch.zeros((4, 4))
+        depth[2, 2] = 2
+        light_map = (view, projection, depth)
+        floor_normal = torch.tensor([1.0, 1.0, 1.0])
+        self.assertIs(with_floor_depth_bias(light_map, floor_normal, 0), light_map)
+        biased_map = with_floor_depth_bias(light_map, floor_normal, 2)
+        expected = depth.clone()
+        expected[2, 2] = 4
+        torch.testing.assert_close(biased_map[2], expected)
+        points = torch.tensor([[0., 0., 3.], [0., 0., 4.5], [-0.5, 0., 5.]])
+        self.assertEqual(visible(points, biased_map, 0)[0].tolist(), [True, False, True])

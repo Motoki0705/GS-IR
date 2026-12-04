@@ -19,7 +19,7 @@ from pbr.renderutils.bsdf import bsdf_pbr_specular
 from tennis_s1.bake import ambient_visibility, load_volume
 from tennis_s1.fit import fitted_shading, gbuffer, lighting_modules, model_from_checkpoint, require_completed, upstream_parameters
 from tennis_s1.inputs import digest, read_json, safe_id, synthetic_cameras
-from tennis_s1.optics import field, receiver_corners, shadow_map, visible, weather_box_mask
+from tennis_s1.optics import field, receiver_corners, shadow_map, visible, weather_box_mask, with_floor_depth_bias
 from tennis_s1.timing import Timings
 
 
@@ -168,6 +168,11 @@ def relight(request, fixture=None):
     bias = shadow["bias_metres"] * cfg["scene_units_per_metre"]
     if not math.isfinite(bias) or bias <= 0:
         raise ValueError("Positive cast-shadow bias required")
+    depth_bias_texels = shadow.get("depth_bias_texels", 0)
+    if depth_bias_texels:
+        if plan is None:
+            raise ValueError("Texel depth bias requires the aligned floor plane")
+        floor_normal = gaussians[0].new_tensor(plan["nht_from_reference_court"])[:3, 2]
     scene = Path(cfg["scene"])
     cameras = fixture if fixture is not None else synthetic_cameras(scene, request["split"])
     groups = light_groups(request["views"])
@@ -195,6 +200,8 @@ def relight(request, fixture=None):
                                crop_casters=crop)
                     for ray in dirs
                 ]
+                if depth_bias_texels:
+                    maps = [with_floor_depth_bias(image, floor_normal, depth_bias_texels) for image in maps]
                 group_id = light_id.rsplit("-i", 1)[0]
                 cache_builds[group_id] = cache_builds.get(group_id, 0) + 1
                 timing.stop(start, "maps_per_disk" if completed else "maps_first_disk", len(casters[0]))

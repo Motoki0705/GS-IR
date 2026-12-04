@@ -12,13 +12,17 @@ from tennis_s1.__main__ import Measurements
 from tennis_s1.fit import model_from_checkpoint, require_completed
 from tennis_s1.inputs import digest, read_json
 from tennis_s1.observe_blockers import coordinates_in_court, ground_coordinates
-from tennis_s1.optics import caster_mask, field, light_coordinates, light_view, lite_depth, weather_box_mask
+from tennis_s1.optics import (
+    caster_mask, field, light_coordinates, light_view, lite_depth, weather_box_mask, with_floor_depth_bias,
+)
 from tennis_s1.relight import read_receiver_plan, receiver_domain, sun_samples
 from tennis_s1.shadow_probe import distribution, in_unobstructed_interior, net_profiles
 
 
 NO_SHADOW, TALL, PERIMETER, NET_POST, SELF_SHADOW, FLOATING = range(6)
 CLASS_NAMES = ("open", "tall", "perimeter", "net_post", "self_shadow", "floating")
+BIAS_TEXELS = (0, 1, 2, 4, 8)
+FALSE_SHADOW_LIMIT = 0.05
 
 
 def caster_classes(xyz, plan):
@@ -128,8 +132,21 @@ def check_crossing_fixture(device):
         raise ValueError("The coincident-depth opacity crossing did not identify the second splat")
 
 
+def summarize_gate(lights):
+    failed = [key for key, row in lights.items() if row["false_shadow_fraction"] > FALSE_SHADOW_LIMIT]
+    posts = [row["net_post"] for row in lights.values() if "net_post" in row]
+    post_ok = len(posts) == 4 and all(post["pass"] for post in posts)
+    if failed:
+        floor_dominates = all(lights[key]["classes"]["self_shadow"]["floor_points"]
+                              > lights[key]["classes"]["floating"]["floor_points"] for key in failed)
+        decision = "floor_self_shadow" if floor_dominates else "floating_or_mixed"
+    else:
+        decision = "passed" if post_ok else "post_shadow_failed"
+    return {"decision": decision, "failed_lights": failed, "post_shadows_passed": post_ok, "lights": lights}
+
+
 @torch.no_grad()
-def measure(request, original, observation_weights, output, metric):
+def measure(request, original, observation_weights, output, metric, baseline=None):
     model, saved = model_from_checkpoint(request["geometry"])
     require_completed(saved, "geometry")
     if saved["iteration"] != 30000 or saved["geometry_sha256"] != original["geometry_sha256"]:
@@ -151,7 +168,16 @@ def measure(request, original, observation_weights, output, metric):
         raise ValueError("The frozen caster box or Gaussian order differs")
     surface_bias = settings["bias_metres"] * request["config"]["scene_units_per_metre"]
     map_args = (domain, box_casters, box_ids, settings["resolution"], settings["padding_scene_units"])
-    summaries, raw = {}, {}
+    factors = BIAS_TEXELS if baseline is not None else (0,)
+    candidates = {factor: {} for factor in factors}
+    raw = {}
+    floor_normal = matrix[:3, 2].float()
+    if baseline is not None and (
+        baseline["decision"] != "floor_self_shadow"
+        or baseline["geometry_sha256"] != original["geometry_sha256"]
+        or baseline["lights"].keys() != original["lights"].keys()
+    ):
+        raise ValueError("The depth-bias sweep requires the matching completed v2 baseline")
     for key in original["lights"]:
         light = read_json(Path(request["lights"]) / f"{key}.json", "court_weather_sun_light_v1")
         world_sun = xyz.new_tensor(light["direction_to_sun_in_nht_scene"])
@@ -159,60 +185,71 @@ def measure(request, original, observation_weights, output, metric):
         rays, strengths = sun_samples(light, xyz.device)
         centre, ids = traced_map(world_sun, *map_args)
         maps, map_ids = zip(*(traced_map(ray, *map_args) for ray in rays), strict=True)
-        vis, coverage, caster = trace_disk(points, centre, ids, maps, map_ids, rays, strengths, world_sun, surface_bias)
         region = in_unobstructed_interior(xy, plan, court_sun)
-        dark = vis < 0.5
-        if not coverage[region].all() or not (caster[region & dark] >= 0).all():
-            raise ValueError(f"{key}: a shaded point could not be attributed to a caster")
-        median = float(torch.quantile(vis[region], 0.5))
-        high = float((vis[region] >= 0.9).float().mean())
-        baseline = original["lights"][key]["weather_box"]["ground"]
-        if (abs(median - baseline["visibility_interior"]["p50"]) > 1e-6
-                or abs(high - baseline["fraction_interior_visibility_ge_0_9"]) > 1e-6):
-            raise ValueError(f"{key}: the v2 instrumentation changed the original shadow map")
-        caster = torch.where(dark & region, caster, -1)
-        labels = torch.where(caster >= 0, classes[caster.clamp_min(0)], NO_SHADOW)
-        rows = class_summary(labels, caster, region, observation_weights)
-        false = rows["self_shadow"]["floor_points"] + rows["floating"]["floor_points"]
         n = int(region.sum())
-        summaries[key] = {
-            "floor_roi_points": n, "floor_visibility": distribution(vis[region]),
-            "fraction_visibility_ge_0_9": high, "classes": rows, "false_shadow_points": false,
-            "false_shadow_fraction": false / n, "real_shadow_fraction": float((region & dark).sum() - false) / n,
-        }
-        if key.startswith(("a090-", "a270-")):
-            profiles = net_profiles(plan, matrix.float(), court_sun, maps, strengths, surface_bias)
-            summaries[key]["net_post"] = summarize_post(
-                profiles, plan["net"]["post_x_m"], plan["ground_alignment_q95_m"],
+        for factor in factors:
+            biased_centre = with_floor_depth_bias(centre, floor_normal, factor)
+            biased_maps = [with_floor_depth_bias(image, floor_normal, factor) for image in maps]
+            vis, coverage, caster = trace_disk(
+                points, biased_centre, ids, biased_maps, map_ids, rays, strengths, world_sun, surface_bias,
             )
-        raw[f"{key}_id"] = caster.int().reshape(grid.shape[:2]).cpu().numpy()
-        raw[f"{key}_class"] = labels.reshape(grid.shape[:2]).cpu().numpy()
-        raw[f"{key}_roi"] = region.reshape(grid.shape[:2]).cpu().numpy()
-        raw[f"{key}_visibility"] = vis.reshape(grid.shape[:2]).cpu().numpy()
-    failed = [key for key, row in summaries.items() if row["false_shadow_fraction"] > 0.05]
-    post_ok = all(row["net_post"]["pass"] for row in summaries.values() if "net_post" in row)
-    decision = "passed"
-    if failed:
-        decision = "floor_self_shadow"
-        if any(summaries[key]["classes"]["floating"]["floor_points"]
-               >= summaries[key]["classes"]["self_shadow"]["floor_points"] for key in failed):
-            decision = "floating_or_mixed"
-    elif not post_ok:
-        decision = "post_shadow_failed"
+            dark = vis < 0.5
+            if not coverage[region].all() or not (caster[region & dark] >= 0).all():
+                raise ValueError(f"{key}: a shaded point could not be attributed to a caster")
+            median = float(torch.quantile(vis[region], 0.5))
+            high = float((vis[region] >= 0.9).float().mean())
+            original_ground = original["lights"][key]["weather_box"]["ground"]
+            if factor == 0 and (abs(median - original_ground["visibility_interior"]["p50"]) > 1e-6
+                                or abs(high - original_ground["fraction_interior_visibility_ge_0_9"]) > 1e-6):
+                raise ValueError(f"{key}: the v2 instrumentation changed the original shadow map")
+            caster = torch.where(dark & region, caster, -1)
+            labels = torch.where(caster >= 0, classes[caster.clamp_min(0)], NO_SHADOW)
+            rows = class_summary(labels, caster, region, observation_weights)
+            false = rows["self_shadow"]["floor_points"] + rows["floating"]["floor_points"]
+            summary = {
+                "floor_roi_points": n, "floor_visibility": distribution(vis[region]),
+                "fraction_visibility_ge_0_9": high, "classes": rows, "false_shadow_points": false,
+                "false_shadow_fraction": false / n, "real_shadow_fraction": float((region & dark).sum() - false) / n,
+            }
+            if key.startswith(("a090-", "a270-")):
+                profiles = net_profiles(plan, matrix.float(), court_sun, biased_maps, strengths, surface_bias)
+                summary["net_post"] = summarize_post(
+                    profiles, plan["net"]["post_x_m"], plan["ground_alignment_q95_m"],
+                )
+            candidates[factor][key] = summary
+            if baseline is None:
+                raw[f"{key}_id"] = caster.int().reshape(grid.shape[:2]).cpu().numpy()
+                raw[f"{key}_class"] = labels.reshape(grid.shape[:2]).cpu().numpy()
+                raw[f"{key}_roi"] = region.reshape(grid.shape[:2]).cpu().numpy()
+                raw[f"{key}_visibility"] = vis.reshape(grid.shape[:2]).cpu().numpy()
     evidence = {
-        "schema": "tennis_s1_shadow_v2_v1", "geometry_step": 30000,
+        "geometry_step": 30000,
         "geometry_sha256": original["geometry_sha256"], "gaussians": len(xyz), "box_gaussians": len(box_ids),
-        "false_shadow_limit": 0.05, "tested_baseline_bias_m": settings["bias_metres"],
-        "decision": decision, "failed_lights": failed, "post_shadows_passed": post_ok,
-        "lights": summaries,
+        "false_shadow_limit": FALSE_SHADOW_LIMIT, "tested_baseline_bias_m": settings["bias_metres"],
     }
-    np.savez_compressed(output / "samples.npz", court_grid_m=grid.cpu().numpy(), caster_centres_m=coords.cpu().numpy(),
-                        caster_max_sigma_m=(gaussians[2].amax(dim=-1) / request["config"]["scene_units_per_metre"]).cpu().numpy(),
-                        caster_opacity=gaussians[1][:, 0].cpu().numpy(), **raw)
-    with (output / "v2.json").open("x") as f:
+    if baseline is None:
+        evidence.update(schema="tennis_s1_shadow_v2_v1", **summarize_gate(candidates[0]))
+        np.savez_compressed(
+            output / "samples.npz", court_grid_m=grid.cpu().numpy(), caster_centres_m=coords.cpu().numpy(),
+            caster_max_sigma_m=(gaussians[2].amax(dim=-1) / request["config"]["scene_units_per_metre"]).cpu().numpy(),
+            caster_opacity=gaussians[1][:, 0].cpu().numpy(), **raw,
+        )
+        filename = "v2.json"
+    else:
+        if candidates[0] != baseline["lights"]:
+            raise ValueError("Zero texels did not reproduce the completed v2 result")
+        rows = [dict(texels=factor, **summarize_gate(lights)) for factor, lights in candidates.items()]
+        chosen = next((row["texels"] for row in rows if row["decision"] == "passed"), None)
+        evidence.update(
+            schema="tennis_s1_shadow_v2_bias_sweep_v1", selected_texels=chosen, candidates=rows,
+            decision="passed" if chosen is not None else "no_acceptable_bias",
+            post_alignment_q95_m=plan["ground_alignment_q95_m"],
+        )
+        filename = "bias-sweep.json"
+    with (output / filename).open("x") as f:
         json.dump(evidence, f, indent=2, allow_nan=False)
     metric.update(
-        decision=decision, gaussians=len(xyz), box_gaussians=len(box_ids),
+        decision=evidence["decision"], gaussians=len(xyz), box_gaussians=len(box_ids),
         output_bytes=sum(p.stat().st_size for p in output.iterdir() if p.is_file()),
     )
 
@@ -223,6 +260,7 @@ def main():
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--observation-arrays", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path)
     args = parser.parse_args()
     if (not os.environ.get("TENNIS_RUN_ID") or os.environ.get("GSIR_REQUIRE_COMPILED_PBR") != "1"
             or torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (12, 0)):
@@ -230,6 +268,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     request = read_json(args.request, "tennis_s1_request_v1")
     original = read_json(args.probe, "tennis_s1_shadow_box_probe_v1")
+    baseline = read_json(args.baseline, "tennis_s1_shadow_v2_v1") if args.baseline else None
     with np.load(args.observation_arrays, allow_pickle=False) as inputs:
         weights = torch.from_numpy(inputs["scene_max_weights"])
     measures = Measurements(args.output / "metrics.jsonl")
@@ -238,7 +277,9 @@ def main():
         with measures.stage("shadow_v2") as metric:
             metric.update(input_request_sha256=digest(args.request), input_probe_sha256=digest(args.probe),
                           input_observation_sha256=digest(args.observation_arrays))
-            measure(request, original, weights.cuda(), args.output, metric)
+            if args.baseline:
+                metric["input_baseline_sha256"] = digest(args.baseline)
+            measure(request, original, weights.cuda(), args.output, metric, baseline)
     finally:
         measures.close()
 

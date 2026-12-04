@@ -125,6 +125,22 @@ def shadow_map(direction, receivers, gaussians, size, padding, *, crop_casters=F
     return w2c, projection, depth
 
 
+def with_floor_depth_bias(light_map, floor_normal, texels):
+    """Add a constant and a floor-slope depth offset in light-space texels."""
+    if not isfinite(texels) or texels < 0:
+        raise ValueError("Shadow depth bias must be finite and non-negative")
+    if texels == 0:
+        return light_map
+    w2c, projection, depth = light_map
+    normal = w2c[:3, :3] @ floor_normal
+    if not torch.isfinite(normal).all() or normal[2].abs() <= 1e-6 * normal.norm():
+        raise ValueError("Shadow depth bias requires a non-grazing aligned floor normal")
+    pitch = 2 / (depth.shape[0] * projection.diag()[:2].abs())
+    floor_slope = (normal[:2] / normal[2]).abs() * pitch
+    offset = texels * (pitch.max() + floor_slope.max())
+    return w2c, projection, torch.where(depth > 0, depth + offset, depth)
+
+
 def light_coordinates(points, light_map):
     w2c, projection, depth = light_map
     local = points @ w2c[:3, :3].T + w2c[:3, 3]
