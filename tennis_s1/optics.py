@@ -16,19 +16,21 @@ def field(model):
     return (model.get_xyz, model.get_opacity, model.get_scaling, model.get_rotation)
 
 
-def lite_depth(gaussians, w2c, projection, size, tan, near, *, orthographic=False):
+def lite_depth(gaussians, w2c, projection, size, tan, near, *, orthographic=False, blocker_indices=None):
     xyz, opacity, scale, rotation = gaussians
     if not len(xyz):
         return torch.zeros((size, size), device=w2c.device)
     view = w2c.T.contiguous()
     empty = xyz.new_empty(0)
-    result = _C.lite_rasterize_gaussians(
+    args = (
         xyz.new_zeros(3), xyz, xyz.new_zeros((len(xyz), 3)), opacity, scale, rotation, empty, empty,
         torch.linalg.solve(w2c[:3, :3], -w2c[:3, 3]),
         view, (view @ projection.T).contiguous(), 1.0, tan[0], tan[1], size, size, 0, False, False,
         orthographic, near, OPACITY_THRESHOLD,
     )
-    return result[-1][0]
+    if blocker_indices is not None:
+        args += (blocker_indices,)
+    return _C.lite_rasterize_gaussians(*args)[-1][0]
 
 
 def light_axes(direction):
