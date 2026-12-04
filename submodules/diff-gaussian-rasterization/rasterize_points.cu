@@ -56,7 +56,8 @@ LiteRasterizeGaussiansCUDA(
 	const bool argmax_depth,
 	const bool orthographic,
 	const float near_plane,
-	const float depth_opacity_threshold
+	const float depth_opacity_threshold,
+	const std::optional<torch::Tensor>& blocker_indices
 ) {
 	if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
 		AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -65,6 +66,17 @@ LiteRasterizeGaussiansCUDA(
 	const int P = means3D.size(0);
 	const int H = image_height;
 	const int W = image_width;
+	int* index_output = nullptr;
+	if (blocker_indices) {
+		const auto& indices = *blocker_indices;
+		TORCH_CHECK(depth_opacity_threshold > 0 && indices.device() == means3D.device() && indices.is_cuda() &&
+			indices.scalar_type() == torch::kInt32 && indices.is_contiguous() &&
+			indices.dim() == 2 && indices.size(0) == H && indices.size(1) == W,
+			"blocker_indices requires a positive opacity threshold and a contiguous CUDA int32 [H, W] tensor");
+		index_output = indices.data_ptr<int>();
+		if (P == 0)
+			indices.fill_(-1);
+	}
 
 	auto int_opts = means3D.options().dtype(torch::kInt32);
 	auto float_opts = means3D.options().dtype(torch::kFloat32);
@@ -116,7 +128,7 @@ LiteRasterizeGaussiansCUDA(
 			out_opacity.contiguous().data<float>(),
 			out_depth.contiguous().data<float>(),
 			radii.contiguous().data<int>(),
-			orthographic, near_plane, depth_opacity_threshold);
+			orthographic, near_plane, depth_opacity_threshold, index_output);
   	}
   	return std::make_tuple(
 		rendered,

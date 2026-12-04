@@ -39,7 +39,8 @@ LiteRasterizeGaussiansCUDA(
 	const bool argmax_depth,
 	const bool orthographic,
 	const float near_plane,
-	const float depth_opacity_threshold);
+	const float depth_opacity_threshold,
+	const std::optional<torch::Tensor>& blocker_indices);
 	
 std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
 	torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

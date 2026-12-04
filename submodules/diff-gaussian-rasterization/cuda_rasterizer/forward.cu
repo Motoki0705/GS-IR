@@ -292,7 +292,8 @@ liteRenderCUDA(
 	float* __restrict__ out_opacity,
 	float* __restrict__ out_depth,
 	bool argmax_depth,
-	float depth_opacity_threshold)
+	float depth_opacity_threshold,
+	int* __restrict__ blocker_indices)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -328,6 +329,7 @@ liteRenderCUDA(
 	float max_weight = 0.0f;
 	float except_depth = 0.0f;
 	float first_depth = 0.0f;
+	int first_index = -1;
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -371,8 +373,10 @@ liteRenderCUDA(
 			if (alpha < 1.0f / 255.0f)
 				continue;
 			float test_T = T * (1 - alpha);
-            if (depth_opacity_threshold > 0 && first_depth == 0 && 1 - test_T >= depth_opacity_threshold)
-                first_depth = depth[collected_id[j]];
+			if (depth_opacity_threshold > 0 && first_depth == 0 && 1 - test_T >= depth_opacity_threshold) {
+				first_index = collected_id[j];
+				first_depth = depth[first_index];
+			}
 			if (test_T < 0.0001f)
 			{
 				done = true;
@@ -418,6 +422,8 @@ liteRenderCUDA(
 		} else {
 			out_depth[pix_id] = 0.0f;
 		}
+		if (blocker_indices != nullptr)
+			blocker_indices[pix_id] = first_index;
 		out_opacity[pix_id] = O;
 	}
 }
@@ -704,7 +710,8 @@ void FORWARD::lite_render(
 	float* out_opacity,
 	float* out_depth,
 	bool argmax_depth,
-	float depth_opacity_threshold)
+	float depth_opacity_threshold,
+	int* blocker_indices)
 {
 	liteRenderCUDA<NUM_CHANNELS><<<grid, block>>>(
 		W, H,
@@ -721,7 +728,8 @@ void FORWARD::lite_render(
 		out_opacity,
 		out_depth,
 		argmax_depth,
-		depth_opacity_threshold);
+		depth_opacity_threshold,
+		blocker_indices);
 }
 
 void FORWARD::render(

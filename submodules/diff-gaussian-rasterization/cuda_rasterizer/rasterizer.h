@@ -65,7 +65,8 @@ namespace CudaRasterizer
 			int* radii,
 			bool orthographic,
 			float near_plane,
-			float depth_opacity_threshold);
+			float depth_opacity_threshold,
+			int* blocker_indices);
 
 		static int forward(
 			std::function<char* (size_t)> geometryBuffer,

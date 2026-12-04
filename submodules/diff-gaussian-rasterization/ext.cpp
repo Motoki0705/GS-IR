@@ -70,7 +70,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::arg("argmax_depth"),
     pybind11::arg("orthographic") = false,
     pybind11::arg("near_plane") = 0.2f,
-    pybind11::arg("depth_opacity_threshold") = 0.0f);
+    pybind11::arg("depth_opacity_threshold") = 0.0f,
+    pybind11::arg("blocker_indices") = pybind11::none());
   m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
   m.def("mark_visible", &markVisible);
 }

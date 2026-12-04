@@ -246,7 +246,8 @@ int CudaRasterizer::Rasterizer::lite_forward(
 	int* radii,
 	bool orthographic,
 	float near_plane,
-	float depth_opacity_threshold)
+	float depth_opacity_threshold,
+	int* blocker_indices)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -362,7 +363,7 @@ int CudaRasterizer::Rasterizer::lite_forward(
 		out_color,
 		out_opacity,
 		out_depth,
-		argmax_depth, depth_opacity_threshold);
+		argmax_depth, depth_opacity_threshold, blocker_indices);
 
 	return num_rendered;
 }

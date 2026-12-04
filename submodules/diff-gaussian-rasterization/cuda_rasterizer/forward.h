@@ -39,7 +39,8 @@ namespace FORWARD
 		float* out_opacity,
 		float* out_depth,
 		bool argmax_depth,
-		float depth_opacity_threshold);
+		float depth_opacity_threshold,
+		int* blocker_indices);
 
 	// Perform initial steps for each Gaussian prior to rasterization.
 	void preprocess(int P, int D, int M,
