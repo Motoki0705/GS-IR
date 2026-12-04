@@ -405,7 +405,8 @@ int CudaRasterizer::Rasterizer::forward(
 	int* radii,				// [P]
 	bool debug,
 	float near_plane,
-	float depth_opacity_threshold)
+	float depth_opacity_threshold,
+	float* max_render_weights)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -546,7 +547,7 @@ int CudaRasterizer::Rasterizer::forward(
 		out_roughness,
 		out_metallic,
 		argmax_depth,
-		inference, depth_opacity_threshold), debug)
+		inference, depth_opacity_threshold, max_render_weights), debug)
 
 	return num_rendered;
 }

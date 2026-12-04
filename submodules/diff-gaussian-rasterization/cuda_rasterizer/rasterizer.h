@@ -103,7 +103,8 @@ namespace CudaRasterizer
 			int* radii,
 			bool debug,
 			float near_plane,
-			float depth_opacity_threshold);
+			float depth_opacity_threshold,
+			float* max_render_weights);
 
 		static void backward(
 			const int P, int D, int M, int R,

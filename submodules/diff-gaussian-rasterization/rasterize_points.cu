@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <cuda_runtime_api.h>
 #include <memory>
+#include <optional>
 #include "cuda_rasterizer/config.h"
 #include "cuda_rasterizer/rasterizer.h"
 #include <fstream>
@@ -156,7 +157,8 @@ RasterizeGaussiansCUDA(
 	const bool inference,
 	const bool debug,
 	const float near_plane,
-	const float depth_opacity_threshold
+	const float depth_opacity_threshold,
+	const std::optional<torch::Tensor>& max_render_weights
 ) {
 	if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
 		AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -165,6 +167,15 @@ RasterizeGaussiansCUDA(
 	const int P = means3D.size(0);
 	const int H = image_height;
 	const int W = image_width;
+	float* weight_output = nullptr;
+	if (max_render_weights) {
+		const auto& weights = *max_render_weights;
+		TORCH_CHECK(weights.device() == means3D.device() && weights.is_cuda() &&
+			weights.scalar_type() == torch::kFloat32 && weights.is_contiguous() &&
+			weights.dim() == 1 && weights.size(0) == P,
+			"max_render_weights must be a contiguous CUDA float32 vector with one entry per Gaussian");
+		weight_output = weights.data_ptr<float>();
+	}
 
 	auto int_opts = means3D.options().dtype(torch::kInt32);
 	auto float_opts = means3D.options().dtype(torch::kFloat32);
@@ -229,7 +240,7 @@ RasterizeGaussiansCUDA(
 			out_roughness.contiguous().data<float>(),
 			out_metallic.contiguous().data<float>(),
 			radii.contiguous().data<int>(),
-			debug, near_plane, depth_opacity_threshold);
+			debug, near_plane, depth_opacity_threshold, weight_output);
   	}
   	return std::make_tuple(
 		rendered,

@@ -10,6 +10,7 @@
  */
 
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include "rasterize_points.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -45,7 +46,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::arg("inference"),
     pybind11::arg("debug"),
     pybind11::arg("near_plane") = 0.2f,
-    pybind11::arg("depth_opacity_threshold") = 0.0f);
+    pybind11::arg("depth_opacity_threshold") = 0.0f,
+    pybind11::arg("max_render_weights") = pybind11::none());
   m.def("lite_rasterize_gaussians", &LiteRasterizeGaussiansCUDA,
     pybind11::arg("background"),
     pybind11::arg("means3D"),

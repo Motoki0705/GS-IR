@@ -12,6 +12,7 @@
 #pragma once
 #include <torch/extension.h>
 #include <cstdio>
+#include <optional>
 #include <tuple>
 #include <string>
 	
@@ -69,7 +70,8 @@ RasterizeGaussiansCUDA(
 	const bool inference,
 	const bool debug,
 	const float near_plane,
-	const float depth_opacity_threshold);
+	const float depth_opacity_threshold,
+	const std::optional<torch::Tensor>& max_render_weights);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
 	torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

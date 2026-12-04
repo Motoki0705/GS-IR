@@ -99,7 +99,8 @@ namespace FORWARD
 		float* out_metallic,
 		const bool argmax_depth,
 		const bool inference,
-		const float depth_opacity_threshold);
+		const float depth_opacity_threshold,
+		float* max_render_weights);
 	
 	void depthToNormal(
 		const dim3 grid,

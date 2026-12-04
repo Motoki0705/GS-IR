@@ -453,7 +453,8 @@ renderCUDA(
 	float* __restrict__ out_metallic,
 	bool argmax_depth,
 	bool inference,
-	float depth_opacity_threshold)
+	float depth_opacity_threshold,
+	float* __restrict__ max_render_weights)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -553,6 +554,11 @@ renderCUDA(
 							  normals[collected_id[j] * 3 + 2] * view_dir.z;
 
 			const float weight = alpha * T;
+			if (max_render_weights != nullptr) {
+				// Unsigned IEEE float bits preserve the order of nonnegative weights.
+				atomicMax(reinterpret_cast<unsigned int*>(max_render_weights) + collected_id[j],
+					__float_as_uint(weight));
+			}
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++) {
 				C[ch] += features[collected_id[j] * CHANNELS + ch] * weight;
@@ -745,7 +751,8 @@ void FORWARD::render(
 	float* out_metallic,
 	const bool argmax_depth,
 	const bool inference,
-	const float depth_opacity_threshold)
+	const float depth_opacity_threshold,
+	float* max_render_weights)
 {
 	renderCUDA<NUM_CHANNELS><<<grid, block>>>(
 		W, H,
@@ -773,7 +780,8 @@ void FORWARD::render(
 		out_metallic,
 		argmax_depth,
 		inference,
-		depth_opacity_threshold);
+		depth_opacity_threshold,
+		max_render_weights);
 }
 
 void FORWARD::preprocess(
