@@ -61,7 +61,7 @@ class CheckpointTest(unittest.TestCase):
         with TemporaryDirectory(prefix="gsir-extension-") as tmp:
             path = Path(tmp) / "request.json"
             path.write_text(json.dumps({
-                "schema": "tennis_s1_request_v1", "config": config, "stop_after_step": 2000,
+                "schema": "tennis_s1_request_v1", "stage": "geometry", "config": config, "stop_after_step": 2000,
             }))
             extension = {
                 "request": {"path": str(path), "sha256": digest(path)},
@@ -74,6 +74,37 @@ class CheckpointTest(unittest.TestCase):
                 check_resume(saved, {**current, "capture_ids": ["frame-3", "frame-0"]}, extension)
             with self.assertRaisesRegex(ValueError, "completed prior benchmark"):
                 check_resume({**saved, "iteration": 1900}, current, extension)
+
+    def test_completed_benchmark_preserves_training_when_promoted_to_production(self):
+        config = {
+            "runtime_lock_sha256": "9" * 64, "mode": "production", "seed": 42,
+            "schedule": {"geometry_steps": 30000, "material_steps": 10000},
+            "bake": {"bound": 3.0, "resolution": 64, "cubemap_px": 256, "sh_height": 256},
+        }
+        current = {"stage": "geometry", "config": config, "capture_ids": ["frame-0", "frame-3"]}
+        old = {
+            **config, "mode": "benchmark", "runtime_lock_sha256": "5" * 64,
+            "benchmark_limits": {"geometry": 7000, "material": 200},
+            "bake": {"bound": 3.0, "resolution": 4, "cubemap_px": 32, "sh_height": 32},
+        }
+        saved = {"contract_sha256": object_id({**current, "config": old}), "iteration": 7000}
+        with TemporaryDirectory(prefix="gsir-production-resume-") as tmp:
+            path = Path(tmp) / "request.json"
+            path.write_text(json.dumps({
+                "schema": "tennis_s1_request_v1", "stage": "geometry", "config": old, "stop_after_step": 7000,
+            }))
+            extension = {
+                "request": {"path": str(path), "sha256": digest(path)},
+                "runtime": {"sha256": old["runtime_lock_sha256"]},
+            }
+            check_resume(saved, current, extension)
+            for key, value in (("seed", 43), ("bake", {**config["bake"], "bound": 4.0})):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "training option"):
+                    check_resume(saved, {**current, "config": {**config, key: value}}, extension)
+            with self.assertRaisesRegex(ValueError, "capture order"):
+                check_resume(saved, {**current, "capture_ids": ["frame-3", "frame-0"]}, extension)
+            with self.assertRaisesRegex(ValueError, "completed prior benchmark"):
+                check_resume({**saved, "iteration": 6999}, current, extension)
 
     def test_world_covariance_distinguishes_physical_shape_changes(self):
         scales = torch.tensor([[0.04, 0.04, 0.04], [0.07, 0.04, 0.03]]).log()

@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from arguments import PipelineParams
-from tennis_s1.fit import gbuffer, model_from_checkpoint, upstream_parameters
+from tennis_s1.fit import gbuffer, model_from_checkpoint, require_completed, upstream_parameters
 from tennis_s1.inputs import read_json, safe_id, synthetic_cameras
 from tennis_s1.optics import column_casters, field, light_coordinates, shadow_map, visible, weather_box_mask
 from tennis_s1.relight import read_receiver_plan, receiver_domain, sun_samples
@@ -151,6 +151,10 @@ def camera_probes(cameras, plan, matrix, sun, maps, weights, bias):
 @torch.no_grad()
 def probe(request):
     model, saved = model_from_checkpoint(request["geometry"])
+    if request["config"]["mode"] == "production":
+        if saved["contract"]["config"] != request["config"]:
+            raise ValueError("The production shadow probe requires geometry from the same configuration")
+        require_completed(saved, "geometry")
     xyz, opacity, scale, _ = gaussians = field(model)
     shadow = request["shadow"]
     plan = read_receiver_plan(shadow["receiver_plan"])

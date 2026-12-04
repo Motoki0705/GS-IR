@@ -62,16 +62,24 @@ def check_resume(prior, identity, extension):
             raise ValueError("The prior benchmark request hash changed")
         earlier = read_json(ref["path"], "tennis_s1_request_v1")
         old, current = earlier["config"], identity["config"]
-        if identity["stage"] != "geometry" or old["mode"] != "benchmark" or current["mode"] != "benchmark":
-            raise ValueError("Only geometry benchmarks can extend their target")
+        if (earlier["stage"] != "geometry" or identity["stage"] != "geometry"
+                or old["mode"] != "benchmark" or current["mode"] not in ("benchmark", "production")):
+            raise ValueError("Only a completed geometry benchmark can extend into a full-capture run")
         old_limit = stage_limit(old, "geometry")
         if not (earlier["stop_after_step"] == prior["iteration"] == old_limit < stage_limit(current, "geometry")):
             raise ValueError("The geometry extension must resume its completed prior benchmark")
-        # The launcher has already verified the parent runtime and the shared
-        # native build. Match every training option except the declared stop.
-        limits = {**current["benchmark_limits"], "geometry": old_limit}
-        prior_config = {**current, "benchmark_limits": limits,
+        # The launcher has already verified that both runtimes use the same native build.
+        prior_config = {**current, "mode": "benchmark",
                         "runtime_lock_sha256": extension["runtime"]["sha256"]}
+        if current["mode"] == "production":
+            # Only the downstream AO sampling grid changes when promoting geometry.
+            prior_config["bake"] = {
+                **current["bake"],
+                **{name: old["bake"][name] for name in ("resolution", "cubemap_px", "sh_height")},
+            }
+            prior_config["benchmark_limits"] = old["benchmark_limits"]
+        else:
+            prior_config["benchmark_limits"] = {**current["benchmark_limits"], "geometry": old_limit}
         if old != prior_config:
             raise ValueError("The benchmark extension changed a training option")
         expected = {**identity, "config": prior_config}
