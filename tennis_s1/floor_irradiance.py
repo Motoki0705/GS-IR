@@ -13,8 +13,22 @@ from utils.sh_utils import components_from_spherical_harmonics
 from tennis_s1.bake import DEGREE, load_volume
 from tennis_s1.fit import lighting_modules, model_from_checkpoint, require_completed
 from tennis_s1.inputs import digest, read_json
+from tennis_s1.observe_blockers import coordinates_in_court
 from tennis_s1.optics import field, shadow_map, visible, weather_box_mask, with_floor_depth_bias
 from tennis_s1.relight import light_groups, linear_sky, read_receiver_plan, receiver_domain, save_image_arrays, sun_samples
+from tennis_s1.shadow_v2 import NET_POST, PERIMETER, TALL, caster_classes, trace_disk, traced_map
+
+
+def floor_shadow_casters(xyz, court, scope):
+    """Restrict direct-light casters while retaining the v2 class for attribution."""
+    keep = weather_box_mask(xyz, court)
+    if scope == "weather_box":
+        return keep, None
+    if scope != "v2_real":
+        raise ValueError(f"Unknown floor shadow caster scope: {scope}")
+    transform = torch.as_tensor(court["nht_from_reference_court"], dtype=torch.float64, device=xyz.device)
+    categories = caster_classes(coordinates_in_court(xyz, transform), court)
+    return keep & ((categories == TALL) | (categories == PERIMETER) | (categories == NET_POST)), categories
 
 
 def irradiance_basis(directions, solid_angles, normal):
@@ -70,7 +84,11 @@ def evaluate_floor_irradiance(request):
         raise ValueError("Expected the approved 2-texel floor correction")
     plan = read_receiver_plan(shadow["receiver_plan"])
     receivers, crop = receiver_domain(shadow, gaussians, plan)
-    keep = weather_box_mask(gaussians[0], plan)
+    scope = request.get("floor_shadow_casters", "weather_box")
+    keep, categories = floor_shadow_casters(gaussians[0], plan, scope)
+    track_casters = scope == "v2_real" and request["split"] == "calibration"
+    if track_casters and not crop:
+        raise ValueError("Calibration caster attribution requires the shared receiver crop")
     casters = tuple(values[keep] for values in gaussians)
     bias = shadow["bias_metres"] * cfg["scene_units_per_metre"]
     if not math.isfinite(bias) or bias <= 0:
@@ -100,13 +118,24 @@ def evaluate_floor_irradiance(request):
             directions, strengths = sun_samples(light, normal.device)
             if maps is None:
                 first_dirs = directions
-                maps = [
-                    with_floor_depth_bias(shadow_map(
-                        ray, receivers, casters, shadow["resolution"], shadow["padding_scene_units"],
-                        crop_casters=crop,
-                    ), floor_normal, shadow["depth_bias_texels"])
-                    for ray in directions
-                ]
+                if track_casters:
+                    axis = normal.new_tensor(light["direction_to_sun_in_nht_scene"])
+                    args = (receivers, casters, keep.nonzero().flatten(),
+                            shadow["resolution"], shadow["padding_scene_units"])
+                    centre, centre_ids = traced_map(axis, *args)
+                    centre = with_floor_depth_bias(centre, floor_normal, shadow["depth_bias_texels"])
+                    traced, map_ids = zip(*(traced_map(ray, *args) for ray in directions), strict=True)
+                    maps = [with_floor_depth_bias(image, floor_normal, shadow["depth_bias_texels"])
+                            for image in traced]
+                    del traced
+                else:
+                    maps = [
+                        with_floor_depth_bias(shadow_map(
+                            ray, receivers, casters, shadow["resolution"], shadow["padding_scene_units"],
+                            crop_casters=crop,
+                        ), floor_normal, shadow["depth_bias_texels"])
+                        for ray in directions
+                    ]
                 cache_builds[light_id.rsplit("-i", 1)[0]] = len(maps)
             if not directions.equal(first_dirs):
                 raise ValueError("Shadow maps cannot be reused for different ray directions")
@@ -127,15 +156,27 @@ def evaluate_floor_irradiance(request):
             # A truncated visibility expansion can give negative integrals. Record
             # them before enforcing the physical nonnegative irradiance range.
             name = f"{key}--{light_id}.npz"
-            save_image_arrays(output / name, {
+            arrays = {
                 "capture": capture.clamp_min(0), "relit": sky.clamp_min(0) + direct[:, None],
                 "shadow_visibility": sun_visibility, "shadow_coverage": shadow_coverage,
                 "ambient_coverage": ambient_coverage,
-            })
+            }
+            if track_casters:
+                visibility, covered, hit = trace_disk(
+                    points, centre, centre_ids, maps, map_ids, directions, strengths, axis, bias,
+                )
+                torch.testing.assert_close(visibility, sun_visibility, atol=0, rtol=0)
+                shaded = covered & (visibility < 0.5)
+                if not torch.equal(covered, shadow_coverage) or not (hit[shaded] >= 0).all():
+                    raise ValueError("Filtered calibration shadow could not be attributed")
+                arrays["shadow_caster"] = torch.where(shaded, hit, -1)
+                arrays["shadow_caster_class"] = torch.where(shaded, categories[hit.clamp_min(0)], 0)
+            save_image_arrays(output / name, arrays)
             completed.append({
                 "base_sample_id": key, "light_id": light_id, "output": name, "receivers": len(xyz),
                 "negative_capture_points": int((capture < 0).any(-1).sum()),
                 "negative_sky_points": int((sky < 0).any(-1).sum()),
             })
     return {"gaussians": len(model.get_xyz), "casters_before_direction_cull": len(casters[0]),
+            "floor_shadow_casters": scope,
             "cache_builds": cache_builds, "completed": completed}
